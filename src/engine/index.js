@@ -1,5 +1,5 @@
 export { buildTurnText, HISTORY_BUDGET, HISTORY_LIMIT, REPLY_LIMIT } from './context.js'
-export { DEFAULT_MAX_HOPS, ENGINE_API_VERSION, GroupEngine } from './group-engine.js'
+export { DEFAULT_MAX_HOPS, ENGINE_API_VERSION, GroupEngine, UNLIMITED_HOPS } from './group-engine.js'
 export { MentionError } from './mentions.js'
 export { MemoryStore } from './memory-store.js'
 export { SqliteStore } from './sqlite-store.js'

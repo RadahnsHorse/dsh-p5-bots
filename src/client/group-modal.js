@@ -3,6 +3,10 @@ import { renderMaskAvatar, useThemePortraits } from './avatars.js'
 import { classifyGroupMemberDiff, resolveNextReplyMode } from './chat-helpers.js'
 import { ensureBotsStyles } from './chat-styles.js'
 
+// Mirrors the engine's DEFAULT_MAX_HOPS; a group saved with 0 hops never pauses its relay chain.
+const DEFAULT_GROUP_HOPS = 8
+const MAX_GROUP_HOPS = 999
+
 export function createSessionChangeDialog(React) {
   const { createElement: h, useEffect, useRef, useState } = React
   return function SessionChangeDialog({ member, onClose, onAction }) {
@@ -114,6 +118,8 @@ export function createGroupConfigModal(React, ReactDOM) {
     const [replyBotId, setReplyBotId] = useState(() => (
       isEdit && group.replyMode?.kind === 'bot' ? (group.replyMode.botId ?? '') : (bots[0]?.id ?? '')
     ))
+    const [hopUnlimited, setHopUnlimited] = useState(() => isEdit && group.maxHops === 0)
+    const [hopText, setHopText] = useState(() => String(isEdit && group.maxHops > 0 ? group.maxHops : DEFAULT_GROUP_HOPS))
     const [confirmDelete, setConfirmDelete] = useState(Boolean(initialConfirmDelete))
     const [busy, setBusy] = useState(false)
     const [err, setErr] = useState('')
@@ -175,6 +181,11 @@ export function createGroupConfigModal(React, ReactDOM) {
       event.preventDefault()
       if (!name.trim()) { setErr('请输入群聊名称'); return }
       if (selectedIds.length === 0) { setErr('请至少保留一名成员'); return }
+      const hops = hopUnlimited ? 0 : Number(hopText)
+      if (!hopUnlimited && !(Number.isInteger(hops) && hops >= 1 && hops <= MAX_GROUP_HOPS)) {
+        setErr(`接力跳数请填 1 到 ${MAX_GROUP_HOPS} 的整数，或勾选「不限制」`)
+        return
+      }
       setBusy(true)
       setErr('')
       try {
@@ -183,7 +194,8 @@ export function createGroupConfigModal(React, ReactDOM) {
           selectedIds
         )
         await onSave({
-          ...(isEdit ? { id: group.id, maxHops: group.maxHops } : {}),
+          ...(isEdit ? { id: group.id } : {}),
+          maxHops: hops,
           name: name.trim(),
           memberIds: selectedIds,
           replyMode
@@ -320,6 +332,26 @@ export function createGroupConfigModal(React, ReactDOM) {
           ...bots.filter((b) => selectedIds.includes(b.id)).map((b) =>
             h('option', { key: b.id, value: `bot:${b.id}` }, `指定成员：${b.name}`)
           ))
+        ),
+        h('div', null,
+          h('div', { style: { marginBottom: '4px', fontWeight: 800, fontSize: '13px' } }, '接力跳数上限'),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' } },
+            h('input', {
+              className: 'p5-input', type: 'number', inputMode: 'numeric', min: 1, max: MAX_GROUP_HOPS, step: 1,
+              'aria-label': '接力跳数上限', style: { width: '96px' }, value: hopText,
+              disabled: busy || hopUnlimited, onChange: (event) => setHopText(event.target.value)
+            }),
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' } },
+              h('input', {
+                type: 'checkbox', checked: hopUnlimited, disabled: busy,
+                onChange: (event) => setHopUnlimited(event.target.checked)
+              }),
+              '不限制')
+          ),
+          h('div', { style: { marginTop: '4px', fontSize: '12px', color: 'var(--text-muted)' } },
+            hopUnlimited
+              ? '不限制时，成员之间可能互相叫个不停并一直消耗额度，需要时在群里点「停止」。'
+              : '成员互相叫来叫去，达到这个次数就暂停，点「继续」再放行同样的次数。新上限只对之后开始的接力生效。')
         ),
         isEdit && confirmDelete && h('div', { className: 'modal-danger-confirm', role: 'alert' },
           h('div', { className: 'modal-danger-copy' },

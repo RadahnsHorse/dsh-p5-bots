@@ -105,6 +105,8 @@ export function createRosterViews(React, deps = {}) {
 
   const catalogRequests = new Map()
   const catalogCache = new Map()
+  // The newest read per cache key; an older answer may still reach its own caller but never the cache.
+  const catalogOwner = new Map()
   const statusCache = new Map()
   const clientCatalogTtl = 60_000
   const clientStatusTtl = 30_000
@@ -132,7 +134,9 @@ export function createRosterViews(React, deps = {}) {
 
   function loadCatalog(runtimeId, authMode, refresh, retries, botId, model) {
     const cacheKey = JSON.stringify([runtimeId, authMode, botId, model])
-    if (retries || refresh) {
+    // A retry or an explicit refresh asks the host to skip what it remembered about this CLI and look again.
+    const explicit = Boolean(retries || refresh)
+    if (explicit) {
       invalidateClientCache(runtimeId)
     } else {
       const hit = cachedValue(catalogCache, cacheKey)
@@ -140,17 +144,23 @@ export function createRosterViews(React, deps = {}) {
     }
     const key = JSON.stringify([runtimeId, authMode, refresh, retries, botId, model])
     if (!catalogRequests.has(key)) {
-      // Retry asks the host to skip what it remembered about this CLI and look again.
-      const params = { runtime: runtimeId, ...(authMode ? { authMode } : {}), ...(retries ? { fresh: '1' } : {}), ...(botId ? { botId } : {}),
+      const params = { runtime: runtimeId, ...(authMode ? { authMode } : {}), ...(explicit ? { fresh: '1' } : {}), ...(botId ? { botId } : {}),
         ...(model ? { model } : {}) }
+      // An ordinary read overtaken by an explicit one must not put its older list back afterwards.
+      const owner = {}
+      if (explicit || !catalogOwner.has(cacheKey)) catalogOwner.set(cacheKey, owner)
       catalogRequests.set(key, request(runtime + '/models', { params })
         .then(catalog => {
           if (runtimeId === 'pi') catalog = withEffortLists(catalog)
-          if (runtimeId !== 'minimax' && catalog?.state === 'ready') catalogCache.set(cacheKey, { value: catalog, expires: Date.now() + clientCatalogTtl })
-          if (runtimeId === 'pi' && catalog?.state === 'ready') lastPiCatalog = catalog
+          const owns = catalogOwner.get(cacheKey) === owner
+          if (owns && runtimeId !== 'minimax' && catalog?.state === 'ready') catalogCache.set(cacheKey, { value: catalog, expires: Date.now() + clientCatalogTtl })
+          if (owns && runtimeId === 'pi' && catalog?.state === 'ready') lastPiCatalog = catalog
           return catalog
         })
-        .finally(() => catalogRequests.delete(key)))
+        .finally(() => {
+          catalogRequests.delete(key)
+          if (catalogOwner.get(cacheKey) === owner) catalogOwner.delete(cacheKey)
+        }))
     }
     return catalogRequests.get(key)
   }
@@ -302,7 +312,7 @@ export function createRosterViews(React, deps = {}) {
     title: '完全权限：所有命令和改文件自动允许'
   }, '全权')
 
-  function MinimaxAuth({ botId, mode = 'oauth', status, changeMode, refresh }) {
+  function MinimaxAuth({ botId, mode = 'oauth', status, changeMode, refresh, refreshCatalog }) {
     const [command, setCommand] = useState('')
     const [failure, setFailure] = useState('')
     const [busy, setBusy] = useState(false)
@@ -328,7 +338,8 @@ export function createRosterViews(React, deps = {}) {
           command && hint(mode === 'oauth' ? '复制到本机 PowerShell，打开官方 CLI 打印的国内站授权地址；不要把设备码粘贴到聊天。'
             : '复制到本机 PowerShell，仅在官方 CLI 的提示中输入 Key。插件不接收 Key。'),
           command && h('textarea', { className: 'p5-input', readOnly: true, value: command, 'aria-label': '可复制的 PowerShell 命令', rows: 3 }),
-          button('重新检查认证', { onClick: refresh, disabled: busy || status.state === 'checking' }, 'p5-btn-sm')),
+          button('重新检查认证', { onClick: refresh, disabled: busy || status.state === 'checking' }, 'p5-btn-sm'),
+          button('刷新型号', { onClick: refreshCatalog, disabled: busy }, 'p5-btn-sm')),
       errorNotice(failure))
   }
 
@@ -423,7 +434,8 @@ export function createRosterViews(React, deps = {}) {
           setNotice('API 配置已保存')
           refresh()
         } else if (action === 'refresh') {
-          await request(runtime + '/refresh-models', { method: 'POST', body: { runtime: id, authMode: mode } })
+          // Only the API key path keeps a model list of its own on the host to re-read.
+          if (mode === 'api') await request(runtime + '/refresh-models', { method: 'POST', body: { runtime: id, authMode: mode } })
         } else {
           const result = await request(runtime + '/test-connection', { method: 'POST', body: { ...selection, authMode: mode, permission } })
           setTested({ key: testKey, result })
@@ -433,7 +445,7 @@ export function createRosterViews(React, deps = {}) {
         if (action === 'test') setTested({ key: testKey, result: { state: 'unavailable', authMode: mode } })
       }
       finally {
-        if (mode === 'api' && action !== 'save') refreshCatalog()
+        if (action !== 'save' && (action === 'refresh' || mode === 'api')) refreshCatalog()
         setBusy(false)
       }
     }
@@ -480,6 +492,8 @@ export function createRosterViews(React, deps = {}) {
         button('刷新型号', { onClick: () => perform('refresh'), disabled: busy || loadingApi || !apiSettings.keyMask }, 'p5-btn-sm')),
       mode === 'oauth' && state === 'needs-login' &&
         button('登录', { onClick: login, disabled: Boolean(flow) || busy }, 'p5-btn-sm'),
+      // Every other way in reads the CLI's own list, so the refresh is a fresh catalog read.
+      mode !== 'api' && button('刷新型号', { onClick: () => perform('refresh'), disabled: Boolean(flow) || busy }, 'p5-btn-sm'),
       (status.state === 'ready' || testResult?.state === 'ready' || mode === 'local' || mode === 'api') &&
         button('测试连接', {
           onClick: () => perform('test'), disabled: Boolean(flow) || busy || !canSaveModel(selection) ||
@@ -848,7 +862,8 @@ export function createRosterViews(React, deps = {}) {
             '只有 Joker 能在这页改。不选就等于现在的默认强度。'),
           presetChoice(selection, value.permission, catalog, next => change({ selection: next }), loading || Boolean(error)),
           !pool && (selection.runtime === 'minimax' ? h(MinimaxAuth, {
-            key: selection.authMode ?? 'oauth', botId, mode: selection.authMode, status: authStatus, changeMode: changeAuthMode, refresh: refreshAuth
+            key: selection.authMode ?? 'oauth', botId, mode: selection.authMode, status: authStatus, changeMode: changeAuthMode, refresh: refreshAuth,
+            refreshCatalog
           }) : h(Auth, { key: selection.runtime, selection, permission: value.permission,
             status: authStatus, changeMode: changeAuthMode, refreshCatalog, refresh: refreshAuth }))),
         useCustomInput && selection.model && !isCliModelId(selection.model) && hint('请输入有效的完整型号。'),

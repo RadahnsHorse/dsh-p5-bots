@@ -11,7 +11,9 @@ import { normalizeTurnUsage } from '../runtime/usage.js'
 import { commandText } from '../runtime/cli-commands.js'
 
 export const ENGINE_API_VERSION = 1
-export const DEFAULT_MAX_HOPS = 6
+export const DEFAULT_MAX_HOPS = 8
+// A group whose maxHops is 0 never pauses a relay chain; any positive integer pauses after that many hops.
+export const UNLIMITED_HOPS = 0
 
 const messageOf = (error) => error instanceof Error ? error.message : String(error)
 const nonempty = (value) => typeof value === 'string' && Boolean(value.trim())
@@ -193,7 +195,9 @@ export class GroupEngine {
         throw new TypeError('Invalid group reply mode')
       }
       const hopLimit = maxHops ?? previous?.maxHops ?? DEFAULT_MAX_HOPS
-      if (!Number.isSafeInteger(hopLimit) || hopLimit < 1) throw new TypeError('maxHops must be a positive integer')
+      if (!Number.isSafeInteger(hopLimit) || hopLimit < UNLIMITED_HOPS) {
+        throw new TypeError('maxHops must be a positive integer, or 0 for no limit')
+      }
       const previousKind = previous?.kind ?? 'group'
       const groupKind = kind ?? previousKind
       const privateBotId = dmBotId ?? previous?.dmBotId
@@ -657,7 +661,7 @@ export class GroupEngine {
         const trigger = followUp ? null : { sequence, start: target.start, end: target.end, sourceTurnId: source.turnId }
         this.#reserve(group.id, chain.rootSequence, member, chain.hop, trigger, true, events, undefined, undefined, followUp)
       }
-      if (chain.used === chain.maxHops) {
+      if (chain.maxHops !== UNLIMITED_HOPS && chain.used === chain.maxHops) {
         chain.paused = true
         events.push({
           type: 'hop-paused', groupId: group.id, rootSequence: chain.rootSequence,

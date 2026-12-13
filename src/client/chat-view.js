@@ -1389,7 +1389,7 @@ export function createChatView(React, deps = {}) {
             const dstNames = (ho.targetBotIds ?? []).map((id) => botsById.get(id)?.name ?? id).join('、')
             return h('div', { key: item.key, className: 'handoff-divider', role: 'separator' },
               h('div', { className: 'handoff-pill' },
-                h('span', null, `${srcName} 叫了 ${dstNames} · 第 ${ho.hop}/${ho.maxHops} 跳`)
+                h('span', null, `${srcName} 叫了 ${dstNames} · ${ho.maxHops > 0 ? `第 ${ho.hop}/${ho.maxHops} 跳` : `第 ${ho.hop} 跳（不限）`}`)
               )
             )
           }

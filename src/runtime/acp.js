@@ -125,16 +125,20 @@ function mergeCatalogs(fromConfig, fromAvailable) {
   const consumed = new Set()
   const models = []
   const idMap = new Map()
+  const configIds = new Set(fromConfig.models.map(row => row.id))
   for (const cfg of fromConfig.models) {
-    const match = fromAvailable.models.find((avail, index) => {
-      if (consumed.has(index)) return false
-      return avail.id === cfg.id
-        || avail.efforts.some(opt => opt.modelId === cfg.id)
-        || normKey(avail.id) === normKey(cfg.id)
-        || normKey(avail.label) === normKey(cfg.label)
-    })
-    if (match) {
-      consumed.add(fromAvailable.models.indexOf(match))
+    // Similar IDs or identical labels can belong to distinct models (e.g. a preview).
+    // Only use normalization for inferred families whose effort IDs confirm the original wire prefix.
+    const exact = fromAvailable.models.findIndex((avail, index) => !consumed.has(index) && avail.id === cfg.id)
+    const index = exact >= 0 ? exact : fromAvailable.models.findIndex((avail, index) =>
+      !consumed.has(index) && !configIds.has(avail.id) && (
+        avail.efforts.some(opt => opt.modelId === cfg.id) ||
+        (normKey(avail.id) === normKey(cfg.id) && avail.efforts.length > 0 &&
+          avail.efforts.every(opt => opt.modelId === `${cfg.id}-${opt.id}`))
+      ))
+    if (index >= 0) {
+      const match = fromAvailable.models[index]
+      consumed.add(index)
       if (match.efforts.length > 0) {
         const defaultEffort = cfg.defaultEffort && match.efforts.some(opt => opt.id === cfg.defaultEffort)
           ? cfg.defaultEffort

@@ -1,7 +1,7 @@
 import { RpcPeer } from '../../runtime/rpc.js'
 import { protect, silent } from './host-guard.js'
 import { RuntimeFault, providerFault } from './errors.js'
-import { catalogModelDisplay } from './capabilities.js'
+import { catalogModelDisplay, isCliModelId } from './capabilities.js'
 import { modelRow, resolveModel, separateEffort } from './models.js'
 import { splitModelVariants } from './model-variants.js'
 import { acceptedSkillFile, skillRoots } from './skills.js'
@@ -64,15 +64,39 @@ export function createCodexTransport({ jobs, report = silent }) {
     }
   }
 
-  async function modelCatalog(peer, modalities) {
+  // Only the binary's static catalog is reusable. Always query the account afresh.
+  let bundled
+  async function bundledModels(connection) {
+    const key = JSON.stringify([connection.command, connection.prefix, connection.version])
+    if (connection.version && bundled?.key === key) return bundled.rows
+    try {
+      const { code, output } = await jobs.capture(connection.command, [...connection.prefix, 'debug', 'models', '--bundled'],
+        connection.home, { signal: connection.signal, timeout: 4000, stdoutOnly: true, maxOutput: 8 * 1024 * 1024 })
+      if (code !== 0) return []
+      const models = JSON.parse(output).models
+      if (!Array.isArray(models)) return []
+      const rows = models.filter(row => row?.visibility === 'list' && isCliModelId(row.slug))
+        .map(({ slug, display_name, supported_reasoning_levels, default_reasoning_level, input_modalities }) =>
+          ({ slug, display_name, supported_reasoning_levels, default_reasoning_level, input_modalities }))
+      bundled = { key, rows }
+      return rows
+    } catch {
+      connection.signal?.throwIfAborted()
+      return [] // Older CLIs may not implement this optional command.
+    }
+  }
+
+  async function modelCatalog(peer, connection, modalities, selection) {
     const models = []
+    const seen = new Set()
     let selected
     let cursor = null
     do {
-      const page = await peer.request('model/list', { cursor, limit: 100, includeHidden: false })
+      const page = await peer.request('model/list', { cursor, limit: 100, includeHidden: true })
       for (const item of page.data ?? []) {
         const id = item.model ?? item.id
         if (Array.isArray(item.inputModalities)) modalities?.set(id, item.inputModalities)
+        seen.add(id)
         if (item.hidden || !id) continue
         const efforts = (item.supportedReasoningEfforts ?? []).map(({ reasoningEffort }) => reasoningEffort)
         models.push(modelRow(id, item.displayName, efforts, item.defaultReasoningEffort))
@@ -81,13 +105,27 @@ export function createCodexTransport({ jobs, report = silent }) {
       if (page.nextCursor === cursor) break
       cursor = page.nextCursor
     } while (cursor && models.length < 500)
+    // Account metadata wins, including explicit exclusions. Never change the default.
+    if (connection.authMode !== 'api' && (!selection || (selection.model && !seen.has(selection.model) && !selection.customModel))) {
+      for (const row of await bundledModels(connection)) {
+        const id = row.slug
+        if (seen.has(id)) continue
+        seen.add(id)
+        const efforts = Array.isArray(row.supported_reasoning_levels)
+          ? row.supported_reasoning_levels.map(level => level?.effort).filter(isCliModelId) : []
+        const label = typeof row.display_name === 'string' ? row.display_name : id
+        models.push(modelRow(id, label + '（CLI 内置，账号未确认）', efforts,
+          efforts.includes(row.default_reasoning_level) ? row.default_reasoning_level : undefined))
+        if (Array.isArray(row.input_modalities)) modalities?.set(id, row.input_modalities)
+      }
+    }
     return splitModelVariants(models, selected)
   }
 
   async function catalog(connection) {
     const { job, peer } = await open(connection, { notice() {}, serverRequest() { throw new Error('unexpected request') } },
       connection.home.home)
-    try { return await modelCatalog(peer) }
+    try { return await modelCatalog(peer, connection) }
     finally { await job.stop() }
   }
 
@@ -200,7 +238,7 @@ export function createCodexTransport({ jobs, report = silent }) {
 
     job.exited.then(() => finish(undefined), () => finish(undefined))
     const modalities = new Map()
-    visible = command ? { models: [] } : await modelCatalog(peer, modalities)
+    visible = command ? { models: [] } : await modelCatalog(peer, connection, modalities, turn.selection)
     const model = command ? undefined : connection.apiModel && (!turn.selection.model || turn.selection.model === connection.apiModel)
       ? connection.apiModel
       : resolveModel(turn.selection, visible.models, visible.defaultModel, true)

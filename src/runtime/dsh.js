@@ -8,7 +8,9 @@ import { RuntimeFault, providerFault } from './errors.js'
 import { protect, silent } from './host-guard.js'
 import { modelRow, resolveModel } from './models.js'
 import { prepareAttachmentInput } from './turn-attachments.js'
-import { enforcePresetPermission, inspectAgentTools, inspectPreset, presetCatalog } from './dsh-presets.js'
+import {
+  assembledToolNames, enforcePresetPermission, hasToolSetApi, inspectAgentTools, inspectPreset, presetCatalog, presetFault
+} from './dsh-presets.js'
 import { applyDshSkills } from './skills.js'
 import {
   addTurnUsage, contextFromDshStep, fromDshUsage, normalizeTurnUsage, usageForLatestStep,
@@ -100,6 +102,16 @@ async function safeWrite(ctx, turn, execution) {
   } catch { return false }
 }
 
+// DSH 0.2.3-alpha.3 moved the model catalog from sessionController.modelCatalog() to the settings controller's
+// `models` namespace (service `modelController`, method catalog()). Both return { groups }. Prefer the new owner and
+// keep the old one for DSH 0.2.2-rc.5, which has no modelController.
+export function hostModelCatalog(ctx) {
+  const models = ctx.get?.('modelController') ?? ctx.modelController
+  if (typeof models?.catalog === 'function') return models.catalog()
+  if (typeof ctx.sessionController?.modelCatalog === 'function') return ctx.sessionController.modelCatalog()
+  throw new RuntimeFault('host-api-changed', 'DSH 没有提供型号目录接口，请更新怪盗团插件')
+}
+
 function connectionState(ctx, id, directories, settings) {
   const credentials = ctx.get?.('credentials')
   if (id === 'deepseek-account' || id === 'deepseek-official') {
@@ -157,7 +169,7 @@ export function createDshRuntimes(ctx, { createUserMessage, createAssistantMessa
   }
 
   async function catalog(provider, includeStatus = false) {
-    const { groups } = await ctx.sessionController.modelCatalog()
+    const { groups } = await hostModelCatalog(ctx)
     const providers = groups.filter(group => !provider || group.id === provider).map(group => ({
       id: group.id,
       label: group.id === 'deepseek-official' ? 'DeepSeek 官方' : group.id === 'deepseek' ? 'DeepSeek' : group.name ?? group.id,
@@ -338,9 +350,9 @@ export function createDshRuntimes(ctx, { createUserMessage, createAssistantMessa
           try {
             const { id } = await ctx.get('agentPresets').mount(agentCtx, preset)
             if (id !== preset) throw new Error('mismatched preset')
-          } catch {
+          } catch (error) {
             turn.signal.throwIfAborted()
-            throw new RuntimeFault('configuration-invalid', 'DSH 模式已失效，请重选模式')
+            throw presetFault(preset, error)
           }
         }
         if (turn.callTask && preset !== 'none') {
@@ -364,11 +376,9 @@ export function createDshRuntimes(ctx, { createUserMessage, createAssistantMessa
         const audit = safe('approval/audit', info => turn.auditAutoAllow?.(info))
         if (preset) agentCtx.on('system-prompt/assemble', async (assembly, context, next) => {
           try {
-            if (context.scope?.session?.id === sessionId && context.toolSet) {
-              const registry = ctx.tools
-              const projection = registry.selectExecutor(context.scope).describe(
-                registry.definitions(context.scope, context.toolSet))
-              enforcePresetPermission(projection.schemas.map(tool => tool.name), turn.permission)
+            if (context.scope?.session?.id === sessionId) {
+              const offered = assembledToolNames(ctx, context)
+              if (offered) enforcePresetPermission(offered, turn.permission)
             }
             return await next()
           } catch (error) {
@@ -501,7 +511,7 @@ export function createDshRuntimes(ctx, { createUserMessage, createAssistantMessa
       }
       const actual = handle.agent.model?.current?.() ?? agentOptions
       let names
-      if (preset || turn.skills?.length && ctx.tools?.resolve && ctx.get?.('systemPrompt')) {
+      if (preset || turn.skills?.length && (hasToolSetApi(ctx) || ctx.tools?.getAll) && ctx.get?.('systemPrompt')) {
         try { names = await inspectAgentTools(ctx, handle.agent, actual, turn.signal) }
         catch (error) {
           turn.signal.throwIfAborted()
