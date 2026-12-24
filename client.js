@@ -1906,10 +1906,21 @@ function formatElapsed(startedAt, endedAt, now = Date.now()) {
   return `${min}m${String(rem).padStart(2, '0')}s`
 }
 
-function formatTimeClock(ts) {
+// Message time: HH:MM for today, MM-DD HH:MM for any other day; no seconds.
+// Missing or invalid values (old rows never stored a time) return '' instead of inventing one.
+function formatTimeClock(ts, now = Date.now()) {
   if (!ts) return ''
   const d = new Date(ts)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  if (Number.isNaN(d.getTime())) return ''
+  const two = value => String(value).padStart(2, '0')
+  const clock = `${two(d.getHours())}:${two(d.getMinutes())}`
+  const today = new Date(now)
+  const sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate()
+  return sameDay ? clock : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${clock}`
+}
+
+function bubbleClass(base, themed) {
+  return themed ? `${base} is-themed` : base
 }
 
 /**
@@ -2231,11 +2242,1060 @@ function pickDefaultPoolSelection(catalog, runtime = 'dsh-agent') {
   }
 }
 
+// --- src/client/markdown.js ---
+/**
+ * Zero-dependency lightweight GFM parser & React renderer for chat RichText.
+ * Produces React elements directly without raw HTML injection.
+ * Keeps @mentions, /skills, and FileLink working outside code spans/blocks.
+ *
+ * NOTE: scripts/build-client.mjs concatenates this file into a shared function
+ * scope with other src/client/*.js modules. Keep top-level names prefixed with
+ * `md` / `MD_` to avoid collisions, and only use standard named `export function`.
+ */
+
+const MD_MAX_LIST_DEPTH = 3
+const MD_MAX_QUOTE_DEPTH = 6
+const MD_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
+const MD_HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/
+const MD_HR_RE = /^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/
+const MD_QUOTE_RE = /^ {0,3}> ?(.*)$/
+const MD_UL_RE = /^( *)([-*+•])(?:[ \t]+(.*)|[ \t]*)$/
+const MD_OL_RE = /^( *)(\d{1,9})([.)])(?:[ \t]+(.*)|[ \t]*)$/
+const MD_TABLE_SEP_CELL_RE = /^:?-{1,}:?$/
+const MD_TABLE_PARTIAL_CELL_RE = /^:?-{0,}:?$/
+const MD_TABLE_PARTIAL_LINE_RE = /^\s*\|[\s|:-]*$/
+const MD_MAILTO_RE = /^mailto:/i
+const MD_WORD_OR_PATH_RE = /[A-Za-z0-9_\\/:]/
+
+function mdExpandTabs(line) {
+  if (!line.includes('\t')) return line
+  let out = ''
+  let col = 0
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (ch === '\t') {
+      const spaces = 4 - (col % 4)
+      out += ' '.repeat(spaces)
+      col += spaces
+    } else {
+      out += ch
+      col++
+    }
+  }
+  return out
+}
+
+function mdCountIndent(line) {
+  let i = 0
+  while (i < line.length && line[i] === ' ') i++
+  return i
+}
+
+function mdStripIndent(line, count) {
+  const expanded = mdExpandTabs(line)
+  let i = 0
+  while (i < count && i < expanded.length && expanded[i] === ' ') i++
+  return expanded.slice(i)
+}
+
+function mdMatchFenceOpen(line) {
+  const m = MD_FENCE_OPEN_RE.exec(line)
+  if (!m) return null
+  const fence = m[1]
+  const info = m[2].trim()
+  if (fence[0] === '`' && info.includes('`')) return null
+  const lang = info ? info.split(/\s+/)[0] : ''
+  return { char: fence[0], len: fence.length, lang }
+}
+
+function mdIsFenceClose(line, fence) {
+  const m = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)
+  return Boolean(m && m[1][0] === fence.char && m[1].length >= fence.len)
+}
+
+function mdFindClosingTicks(src, from, tickLen) {
+  let idx = from
+  while (idx < src.length) {
+    if (src[idx] !== '`') {
+      idx++
+      continue
+    }
+    let run = 0
+    while (idx + run < src.length && src[idx + run] === '`') run++
+    if (run === tickLen) return idx
+    idx += run
+  }
+  return -1
+}
+
+function mdSplitTableRow(line) {
+  const trimmed = line.trim()
+  if (!trimmed) return []
+  let i = 0
+  if (trimmed[0] === '|') i = 1
+  const cells = []
+  let cur = ''
+  let endedWithPipe = false
+  while (i < trimmed.length) {
+    const ch = trimmed[i]
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      const next = trimmed[i + 1]
+      if (next === '|') {
+        cur += '|'
+        i += 2
+        endedWithPipe = false
+        continue
+      }
+      if (next === '\\') {
+        cur += '\\\\'
+        i += 2
+        endedWithPipe = false
+        continue
+      }
+    }
+    if (ch === '`') {
+      let tickLen = 0
+      while (i + tickLen < trimmed.length && trimmed[i + tickLen] === '`') tickLen++
+      const closeAt = mdFindClosingTicks(trimmed, i + tickLen, tickLen)
+      if (closeAt !== -1) {
+        const span = trimmed.slice(i, closeAt + tickLen).replace(/\\\|/g, '|')
+        cur += span
+        i = closeAt + tickLen
+        endedWithPipe = false
+        continue
+      }
+      cur += trimmed.slice(i, i + tickLen)
+      i += tickLen
+      endedWithPipe = false
+      continue
+    }
+    if (ch === '|') {
+      cells.push(cur.trim())
+      cur = ''
+      i++
+      endedWithPipe = true
+      continue
+    }
+    cur += ch
+    i++
+    endedWithPipe = false
+  }
+  if (!endedWithPipe) cells.push(cur.trim())
+  return cells
+}
+
+function mdParseTableAlign(line, headerLen) {
+  if (!line || !line.includes('|')) return null
+  const cells = mdSplitTableRow(line)
+  if (cells.length === 0 || cells.length !== headerLen) return null
+  const aligns = []
+  for (const cell of cells) {
+    if (!MD_TABLE_SEP_CELL_RE.test(cell)) return null
+    const left = cell.startsWith(':')
+    const right = cell.endsWith(':')
+    aligns.push(left && right ? 'center' : right ? 'right' : left ? 'left' : null)
+  }
+  return aligns
+}
+
+function mdIsPartialTableSep(line, headerLen) {
+  if (!line || !line.includes('|') || !MD_TABLE_PARTIAL_LINE_RE.test(line)) return false
+  if (!line.includes('-')) return false
+  const cells = mdSplitTableRow(line)
+  if (cells.length > headerLen) return false
+  return cells.every(cell => cell === '' || MD_TABLE_PARTIAL_CELL_RE.test(cell))
+}
+
+function mdMatchListItem(line) {
+  if (MD_HR_RE.test(line)) return null
+  const expanded = mdExpandTabs(line)
+  const ul = MD_UL_RE.exec(expanded)
+  if (ul) {
+    const indent = ul[1].length
+    const marker = ul[2]
+    const rest = ul[3] ?? ''
+    const markerEnd = expanded.indexOf(marker, indent) + marker.length
+    const leadSpaces = expanded.slice(markerEnd).match(/^[ \t]*/)[0].length
+    return {
+      ordered: false,
+      start: 1,
+      indent,
+      contentIndent: markerEnd + Math.max(1, leadSpaces),
+      text: rest
+    }
+  }
+  const ol = MD_OL_RE.exec(expanded)
+  if (ol) {
+    const indent = ol[1].length
+    const digits = ol[2]
+    const punct = ol[3]
+    const rest = ol[4] ?? ''
+    const markerEnd = indent + digits.length + punct.length
+    const leadSpaces = expanded.slice(markerEnd).match(/^[ \t]*/)[0].length
+    return {
+      ordered: true,
+      start: Number(digits),
+      indent,
+      contentIndent: markerEnd + Math.max(1, leadSpaces),
+      text: rest
+    }
+  }
+  return null
+}
+
+function mdIsTableStart(lines, i, streaming) {
+  if (i + 1 >= lines.length) return null
+  const headerLine = lines[i]
+  if (!headerLine.includes('|')) return null
+  const headers = mdSplitTableRow(headerLine)
+  if (headers.length === 0) return null
+  const sepLine = lines[i + 1]
+  const aligns = mdParseTableAlign(sepLine, headers.length)
+  if (aligns) return { headers, aligns, partial: false }
+  if (streaming && i + 1 === lines.length - 1 && mdIsPartialTableSep(sepLine, headers.length)) {
+    return { headers, aligns: headers.map(() => null), partial: true }
+  }
+  return null
+}
+
+function mdNormalizeHeadingText(raw) {
+  return String(raw ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim()
+}
+
+function mdParseListBlock(lines, startIdx, streaming, quoteDepth) {
+  const first = mdMatchListItem(lines[startIdx])
+  if (!first) return null
+  const rootList = { type: 'list', ordered: first.ordered, start: first.start, indent: first.indent, items: [] }
+  const stack = [rootList]
+  let i = startIdx
+
+  const addItem = (itemInfo) => {
+    const newItem = { indent: itemInfo.indent, contentIndent: itemInfo.contentIndent, blocks: [] }
+    const textLines = [itemInfo.text]
+    let top = stack[stack.length - 1]
+    if (itemInfo.indent > top.indent) {
+      if (stack.length < MD_MAX_LIST_DEPTH) {
+        const parentItem = top.items[top.items.length - 1]
+        if (parentItem) {
+          const nested = { type: 'list', ordered: itemInfo.ordered, start: itemInfo.start, indent: itemInfo.indent, items: [] }
+          parentItem.blocks.push(nested)
+          stack.push(nested)
+          top = nested
+        }
+      }
+      // When stack.length === MD_MAX_LIST_DEPTH, deeper items stay in level 3.
+    } else {
+      while (stack.length > 1 && itemInfo.indent < top.indent) {
+        stack.pop()
+        top = stack[stack.length - 1]
+      }
+      if (itemInfo.indent === top.indent && itemInfo.ordered !== top.ordered) {
+        if (stack.length > 1) {
+          stack.pop()
+          const parentTop = stack[stack.length - 1]
+          const parentItem = parentTop.items[parentTop.items.length - 1]
+          const replacement = { type: 'list', ordered: itemInfo.ordered, start: itemInfo.start, indent: itemInfo.indent, items: [] }
+          parentItem.blocks.push(replacement)
+          stack.push(replacement)
+          top = replacement
+        } else {
+          // Different root-level list type ends this root list.
+          return null
+        }
+      }
+    }
+    top.items.push(newItem)
+    return { item: newItem, textLines }
+  }
+
+  let current = addItem(first)
+  i++
+
+  const flushItemLines = () => {
+    if (!current) return
+    const nonEmpty = current.textLines.filter(l => l.trim().length > 0)
+    if (nonEmpty.length > 0) {
+      current.item.blocks.push({ type: 'p', text: current.textLines.join('\n').replace(/\n+$/, '') })
+    }
+    current.textLines.length = 0
+  }
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.trim()) {
+      let peek = i + 1
+      while (peek < lines.length && !lines[peek].trim()) peek++
+      if (peek >= lines.length) {
+        i = peek
+        break
+      }
+      const nextExpanded = mdExpandTabs(lines[peek])
+      const nextItem = mdMatchListItem(nextExpanded)
+      if (nextItem && (nextItem.indent >= rootList.indent)) {
+        if (nextItem.indent === rootList.indent && nextItem.ordered !== rootList.ordered) {
+          i = peek
+          break
+        }
+        i = peek
+        continue
+      }
+      const nextIndent = mdCountIndent(nextExpanded)
+      if (current && nextIndent >= current.item.contentIndent) {
+        i = peek
+        // Nested block inside current item follows after blank line.
+        const stripped = mdStripIndent(lines[i], current.item.contentIndent)
+        const fence = mdMatchFenceOpen(stripped)
+        if (fence) {
+          flushItemLines()
+          const codeLines = []
+          i++
+          while (i < lines.length) {
+            const cLine = mdStripIndent(lines[i], current.item.contentIndent)
+            if (mdIsFenceClose(cLine, fence)) {
+              i++
+              break
+            }
+            codeLines.push(cLine)
+            i++
+          }
+          current.item.blocks.push({ type: 'code', lang: fence.lang, value: codeLines.join('\n') })
+          continue
+        }
+        const quoteLines = []
+        if (MD_QUOTE_RE.test(stripped)) {
+          flushItemLines()
+          while (i < lines.length) {
+            const qRaw = mdStripIndent(lines[i], current.item.contentIndent)
+            const qm = MD_QUOTE_RE.exec(qRaw)
+            if (!qm) break
+            quoteLines.push(qm[1])
+            i++
+          }
+          current.item.blocks.push({
+            type: 'quote',
+            blocks: quoteDepth < MD_MAX_QUOTE_DEPTH
+              ? parseMarkdownBlocks(quoteLines.join('\n'), { streaming, _quoteDepth: quoteDepth + 1 })
+              : [{ type: 'p', text: quoteLines.join('\n') }]
+          })
+          continue
+        }
+        continue
+      }
+      break
+    }
+
+    const nextItem = mdMatchListItem(line)
+    if (nextItem && nextItem.indent >= rootList.indent) {
+      flushItemLines()
+      const added = addItem(nextItem)
+      if (!added) break
+      current = added
+      i++
+      continue
+    }
+
+    const expanded = mdExpandTabs(line)
+    const lineIndent = mdCountIndent(expanded)
+    if (current && lineIndent >= current.item.contentIndent) {
+      const stripped = mdStripIndent(line, current.item.contentIndent)
+      const fence = mdMatchFenceOpen(stripped)
+      if (fence) {
+        flushItemLines()
+        const codeLines = []
+        i++
+        while (i < lines.length) {
+          const cLine = mdStripIndent(lines[i], current.item.contentIndent)
+          if (mdIsFenceClose(cLine, fence)) {
+            i++
+            break
+          }
+          codeLines.push(cLine)
+          i++
+        }
+        current.item.blocks.push({ type: 'code', lang: fence.lang, value: codeLines.join('\n') })
+        continue
+      }
+      if (MD_QUOTE_RE.test(stripped)) {
+        flushItemLines()
+        const quoteLines = []
+        while (i < lines.length) {
+          const qRaw = mdStripIndent(lines[i], current.item.contentIndent)
+          const qm = MD_QUOTE_RE.exec(qRaw)
+          if (!qm) break
+          quoteLines.push(qm[1])
+          i++
+        }
+        current.item.blocks.push({
+          type: 'quote',
+          blocks: quoteDepth < MD_MAX_QUOTE_DEPTH
+            ? parseMarkdownBlocks(quoteLines.join('\n'), { streaming, _quoteDepth: quoteDepth + 1 })
+            : [{ type: 'p', text: quoteLines.join('\n') }]
+        })
+        continue
+      }
+      current.textLines.push(stripped)
+      i++
+      continue
+    }
+
+    break
+  }
+
+  flushItemLines()
+  return { node: rootList, nextIdx: i }
+}
+
+/**
+ * Parse GFM-lite markdown text into block AST nodes.
+ * Safe for partial streaming text (unclosed code fences and half table rows).
+ */
+function parseMarkdownBlocks(text, { streaming = false, _quoteDepth = 0 } = {}) {
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n')
+  if (!normalized) return []
+  const lines = normalized.split('\n')
+  const blocks = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.trim()) {
+      while (i < lines.length && !lines[i].trim()) i++
+      continue
+    }
+
+    // 1. Fenced code block (supports unclosed fences while streaming)
+    const fence = mdMatchFenceOpen(line)
+    if (fence) {
+      const codeLines = []
+      i++
+      while (i < lines.length) {
+        if (mdIsFenceClose(lines[i], fence)) {
+          i++
+          break
+        }
+        codeLines.push(lines[i])
+        i++
+      }
+      blocks.push({ type: 'code', lang: fence.lang, value: codeLines.join('\n') })
+      continue
+    }
+
+    // 2. ATX Heading (h1-h3 real headings, h4-h6 bold paragraph at render time)
+    const heading = MD_HEADING_RE.exec(line)
+    if (heading) {
+      blocks.push({ type: 'heading', level: heading[1].length, text: mdNormalizeHeadingText(heading[2]) })
+      i++
+      continue
+    }
+
+    // 3. Horizontal rule
+    if (MD_HR_RE.test(line)) {
+      blocks.push({ type: 'hr' })
+      i++
+      continue
+    }
+
+    // 4. Table (header + separator, or streaming partial separator at EOF)
+    const tableInfo = mdIsTableStart(lines, i, streaming)
+    if (tableInfo) {
+      const { headers, aligns, partial } = tableInfo
+      const rows = []
+      i += 2
+      if (!partial) {
+        while (i < lines.length) {
+          const rowLine = lines[i]
+          if (!rowLine.trim() || !rowLine.includes('|')) break
+          const rawCells = mdSplitTableRow(rowLine)
+          if (rawCells.length === 0) {
+            if (streaming && rowLine.trim() === '|') {
+              i++
+              continue
+            }
+            break
+          }
+          const cells = headers.map((_, colIdx) => rawCells[colIdx] ?? '')
+          rows.push(cells)
+          i++
+        }
+      }
+      blocks.push({ type: 'table', headers, aligns, rows })
+      continue
+    }
+
+    // 5. Blockquote
+    if (MD_QUOTE_RE.test(line)) {
+      const quoteLines = []
+      while (i < lines.length) {
+        const qm = MD_QUOTE_RE.exec(lines[i])
+        if (!qm) break
+        quoteLines.push(qm[1])
+        i++
+      }
+      blocks.push({
+        type: 'quote',
+        blocks: _quoteDepth < MD_MAX_QUOTE_DEPTH
+          ? parseMarkdownBlocks(quoteLines.join('\n'), { streaming, _quoteDepth: _quoteDepth + 1 })
+          : [{ type: 'p', text: quoteLines.join('\n') }]
+      })
+      continue
+    }
+
+    // 6. List (ordered / unordered, max 3 nested levels)
+    if (mdMatchListItem(line)) {
+      const parsed = mdParseListBlock(lines, i, streaming, _quoteDepth)
+      if (parsed) {
+        blocks.push(parsed.node)
+        i = parsed.nextIdx
+        continue
+      }
+    }
+
+    // 7. Paragraph (stops before blank lines or any new block start)
+    const paraLines = [line]
+    i++
+    while (i < lines.length) {
+      const next = lines[i]
+      if (!next.trim()) break
+      if (mdMatchFenceOpen(next)) break
+      if (MD_HEADING_RE.test(next)) break
+      if (MD_HR_RE.test(next)) break
+      if (MD_QUOTE_RE.test(next)) break
+      if (mdMatchListItem(next)) break
+      if (mdIsTableStart(lines, i, streaming)) break
+      paraLines.push(next)
+      i++
+    }
+    blocks.push({ type: 'p', text: paraLines.join('\n') })
+  }
+
+  return blocks
+}
+
+function mdMatchLink(src, start) {
+  if (src[start] !== '[') return null
+  let depth = 1
+  let i = start + 1
+  while (i < src.length && depth > 0) {
+    const ch = src[i]
+    if (ch === '`') {
+      let tickLen = 0
+      while (i + tickLen < src.length && src[i + tickLen] === '`') tickLen++
+      const closeAt = mdFindClosingTicks(src, i + tickLen, tickLen)
+      if (closeAt !== -1) {
+        i = closeAt + tickLen
+        continue
+      }
+      i += tickLen
+      continue
+    }
+    if (ch === '\\' && i + 1 < src.length && (src[i + 1] === '[' || src[i + 1] === ']')) {
+      i += 2
+      continue
+    }
+    if (ch === '[') depth++
+    else if (ch === ']') depth--
+    i++
+  }
+  if (depth !== 0) return null
+  const labelEnd = i - 1
+  if (src[i] !== '(') return null
+  let j = i + 1
+  while (j < src.length && (src[j] === ' ' || src[j] === '\t')) j++
+  if (j >= src.length) return null
+
+  let target = ''
+  if (src[j] === '<') {
+    const closeAngle = src.indexOf('>', j + 1)
+    if (closeAngle === -1 || src.slice(j + 1, closeAngle).includes('\n')) return null
+    target = src.slice(j + 1, closeAngle).trim()
+    j = closeAngle + 1
+  } else {
+    const targetStart = j
+    let parenDepth = 0
+    while (j < src.length) {
+      const ch = src[j]
+      if (ch === ' ' || ch === '\t' || ch === '\n') break
+      if (ch === '(') {
+        parenDepth++
+      } else if (ch === ')') {
+        if (parenDepth === 0) break
+        parenDepth--
+      }
+      j++
+    }
+    target = src.slice(targetStart, j)
+  }
+
+  while (j < src.length && (src[j] === ' ' || src[j] === '\t')) j++
+  if (j < src.length && (src[j] === '"' || src[j] === "'")) {
+    const quote = src[j]
+    const closeQuote = src.indexOf(quote, j + 1)
+    if (closeQuote === -1 || src.slice(j + 1, closeQuote).includes('\n')) return null
+    j = closeQuote + 1
+    while (j < src.length && (src[j] === ' ' || src[j] === '\t')) j++
+  }
+  if (j >= src.length || src[j] !== ')') return null
+  const rawLabel = src.slice(start + 1, labelEnd)
+  const raw = src.slice(start, j + 1)
+  if (!target.trim()) return null
+  return { rawLabel, target: target.trim(), raw, end: j + 1 }
+}
+
+function mdMergeTextNodes(nodes) {
+  const out = []
+  for (const node of nodes) {
+    if (node.type === 'text' && out.length > 0 && out[out.length - 1].type === 'text') {
+      out[out.length - 1] = { type: 'text', value: out[out.length - 1].value + node.value }
+    } else if (node.type !== 'text' || node.value.length > 0) {
+      out.push(node)
+    }
+  }
+  return out
+}
+
+function mdClassifyLink(link) {
+  const { rawLabel, target, raw } = link
+  const localPath = normalizeLocalPathCandidate(target)
+  if (localPath) {
+    return {
+      type: 'file',
+      path: localPath,
+      label: pathDisplayName(localPath, rawLabel),
+      rawLabel,
+      raw
+    }
+  }
+  if (isHttpUrl(target)) {
+    return {
+      type: 'link',
+      href: target,
+      isMailto: false,
+      children: parseMarkdownInline(rawLabel, { inLink: true })
+    }
+  }
+  if (MD_MAILTO_RE.test(target)) {
+    return {
+      type: 'link',
+      href: target,
+      isMailto: true,
+      children: parseMarkdownInline(rawLabel, { inLink: true })
+    }
+  }
+  // Disallowed protocols (javascript:, data:, vbscript:, etc.) stay inert raw text.
+  return { type: 'raw', value: raw }
+}
+
+/**
+ * Parse inline GFM-lite markdown with CJK punctuation-friendly emphasis rules.
+ * Atomic spans (code spans, links) are extracted first so delimiters never cross them.
+ */
+function parseMarkdownInline(text, { inLink = false } = {}) {
+  const src = String(text ?? '')
+  if (!src) return []
+
+  const tokens = []
+  const delims = []
+  let i = 0
+  let textBuf = ''
+
+  const flushText = () => {
+    if (textBuf) {
+      tokens.push({ type: 'text', value: textBuf })
+      textBuf = ''
+    }
+  }
+
+  while (i < src.length) {
+    const ch = src[i]
+
+    // Safe escapes only for \* and \` so Windows paths stay untouched.
+    if (ch === '\\' && i + 1 < src.length && (src[i + 1] === '*' || src[i + 1] === '`')) {
+      textBuf += src[i + 1]
+      i += 2
+      continue
+    }
+
+    // Inline code span (supports multi-backtick runs like ``a`b``)
+    if (ch === '`') {
+      let tickLen = 0
+      while (i + tickLen < src.length && src[i + tickLen] === '`') tickLen++
+      const closeAt = mdFindClosingTicks(src, i + tickLen, tickLen)
+      if (closeAt !== -1) {
+        flushText()
+        let inner = src.slice(i + tickLen, closeAt).replace(/\n/g, ' ')
+        if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^ ]/.test(inner)) {
+          inner = inner.slice(1, -1)
+        }
+        tokens.push({ type: 'code', value: inner })
+        i = closeAt + tickLen
+        continue
+      }
+      textBuf += src.slice(i, i + tickLen)
+      i += tickLen
+      continue
+    }
+
+    // Markdown link [label](target)
+    if (ch === '[' && !inLink) {
+      const link = mdMatchLink(src, i)
+      if (link) {
+        flushText()
+        tokens.push(mdClassifyLink(link))
+        i = link.end
+        continue
+      }
+    }
+
+    // Emphasis / strikethrough delimiter runs (*, _, ~~)
+    if (ch === '*' || ch === '_' || ch === '~') {
+      let runLen = 0
+      while (i + runLen < src.length && src[i + runLen] === ch) runLen++
+      const rawRun = src.slice(i, i + runLen)
+      const prev = i > 0 ? src[i - 1] : ''
+      const next = i + runLen < src.length ? src[i + runLen] : ''
+      const wsBefore = !prev || /\s/.test(prev)
+      const wsAfter = !next || /\s/.test(next)
+
+      if (ch === '~') {
+        if (runLen === 2) {
+          flushText()
+          const node = { type: 'text', value: rawRun }
+          const tokenIdx = tokens.length
+          tokens.push(node)
+          delims.push({ char: '~', count: 2, tokenIdx, canOpen: !wsAfter, canClose: !wsBefore, active: true })
+          i += runLen
+          continue
+        }
+        textBuf += rawRun
+        i += runLen
+        continue
+      }
+
+      let canOpen = !wsAfter
+      let canClose = !wsBefore
+      if (ch === '_') {
+        // Keep identifiers and paths like foo_bar_baz or C:\_tmp\_a untouched.
+        if (prev && MD_WORD_OR_PATH_RE.test(prev)) canOpen = false
+        if (next && MD_WORD_OR_PATH_RE.test(next)) canClose = false
+      }
+      flushText()
+      const node = { type: 'text', value: rawRun }
+      const tokenIdx = tokens.length
+      tokens.push(node)
+      delims.push({ char: ch, count: runLen, tokenIdx, canOpen, canClose, active: true })
+      i += runLen
+      continue
+    }
+
+    textBuf += ch
+    i++
+  }
+  flushText()
+
+  // Pair delimiters left-to-right; prefer exact bold opener when closer has count 2.
+  const wrapped = tokens.map(node => ({ node, dead: false }))
+  const findOpener = (closerPos, closer) => {
+    let fallback = -1
+    for (let o = closerPos - 1; o >= 0; o--) {
+      const cand = delims[o]
+      if (!cand.active || !cand.canOpen || cand.char !== closer.char || cand.count <= 0) continue
+      if (closer.char === '~') return o
+      if (closer.count === 2) {
+        if (cand.count >= 2) return o
+        continue
+      }
+      if (closer.count === 1) {
+        if (cand.count === 1) return o
+        if (cand.count >= 3 && fallback === -1) fallback = o
+        continue
+      }
+      return o
+    }
+    return fallback
+  }
+
+  for (let c = 0; c < delims.length; c++) {
+    const closer = delims[c]
+    while (closer.active && closer.canClose && closer.count > 0) {
+      const o = findOpener(c, closer)
+      if (o === -1) break
+      const opener = delims[o]
+      const use = closer.char === '~'
+        ? 2
+        : (opener.count >= 2 && closer.count >= 2 ? 2 : 1)
+      const wrapType = closer.char === '~' ? 'del' : use === 2 ? 'strong' : 'em'
+
+      // Deactivate any inner delimiters so tags never cross boundaries.
+      for (let m = o + 1; m < c; m++) delims[m].active = false
+
+      const startIdx = opener.tokenIdx
+      const endIdx = closer.tokenIdx
+      const innerNodes = []
+      for (let k = startIdx + 1; k < endIdx; k++) {
+        if (!wrapped[k].dead && wrapped[k].node) {
+          innerNodes.push(wrapped[k].node)
+          wrapped[k].dead = true
+        }
+      }
+
+      opener.count -= use
+      closer.count -= use
+      opener.active = opener.count > 0
+      closer.active = closer.count > 0
+
+      // Replace opener node text with remaining chars, insert wrapper right after it.
+      wrapped[startIdx].node = opener.count > 0 ? { type: 'text', value: opener.char.repeat(opener.count) } : null
+      wrapped[startIdx].dead = opener.count === 0
+      wrapped[endIdx].node = closer.count > 0 ? { type: 'text', value: closer.char.repeat(closer.count) } : null
+      wrapped[endIdx].dead = closer.count === 0
+
+      // Attach wrapped node right at endIdx - 1 slot (always inside (startIdx, endIdx)).
+      const container = { type: wrapType, children: mdMergeTextNodes(innerNodes) }
+      if (endIdx - startIdx > 1) {
+        wrapped[startIdx + 1].node = container
+        wrapped[startIdx + 1].dead = false
+      } else {
+        // Adjacent opener and closer (e.g. `****`): emit literal text instead.
+        wrapped[startIdx].node = { type: 'text', value: opener.char.repeat(use * 2) }
+        wrapped[startIdx].dead = false
+      }
+    }
+  }
+
+  return mdMergeTextNodes(wrapped.filter(slot => !slot.dead && slot.node).map(slot => slot.node))
+}
+
+function mdRenderChatTokens(text, { h, FileLink, memberNames, skillTokens, streaming, tokenizeLine }, keyPrefix) {
+  if (!text) return []
+  const tokens = typeof tokenizeLine === 'function'
+    ? tokenizeLine(text, memberNames, skillTokens, { linkify: !streaming })
+    : [{ kind: 'text', text }]
+  return tokens.map((tok, i) => {
+    const key = `${keyPrefix}-${i}`
+    if (tok.kind === 'code') return h('code', { key }, tok.text)
+    if (tok.kind === 'mention') return h('span', { key, className: 'mention-hl' }, tok.text)
+    if (tok.kind === 'skill') return h('span', { key, className: 'skill-token' }, tok.text)
+    if (tok.kind === 'file') return h(FileLink, { key, path: tok.path, label: tok.label })
+    if (tok.kind === 'http') {
+      return h('a', {
+        key, className: 'http-link', href: tok.href, target: '_blank', rel: 'noreferrer'
+      }, tok.text)
+    }
+    return tok.text
+  })
+}
+
+function mdRenderInlineNodes(nodes, ctx, keyPrefix, { insideLink = false } = {}) {
+  const { h, FileLink, streaming } = ctx
+  const out = []
+  nodes.forEach((node, idx) => {
+    const key = `${keyPrefix}-${idx}`
+    if (node.type === 'code') {
+      out.push(h('code', { key }, node.value))
+      return
+    }
+    if (node.type === 'raw') {
+      out.push(node.value)
+      return
+    }
+    if (node.type === 'text') {
+      if (insideLink) {
+        out.push(node.value)
+      } else {
+        out.push(...mdRenderChatTokens(node.value, ctx, key))
+      }
+      return
+    }
+    if (node.type === 'file') {
+      if (streaming) {
+        out.push(node.rawLabel)
+      } else {
+        out.push(h(FileLink, { key, path: node.path, label: node.label }))
+      }
+      return
+    }
+    if (node.type === 'link') {
+      const linkProps = node.isMailto
+        ? { key, className: 'http-link', href: node.href }
+        : { key, className: 'http-link', href: node.href, target: '_blank', rel: 'noreferrer' }
+      out.push(h('a', linkProps, ...mdRenderInlineNodes(node.children, ctx, key, { insideLink: true })))
+      return
+    }
+    if (node.type === 'strong') {
+      out.push(h('strong', { key, className: 'md-strong' }, ...mdRenderInlineNodes(node.children, ctx, key, { insideLink })))
+      return
+    }
+    if (node.type === 'em') {
+      out.push(h('em', { key, className: 'md-em' }, ...mdRenderInlineNodes(node.children, ctx, key, { insideLink })))
+      return
+    }
+    if (node.type === 'del') {
+      out.push(h('del', { key, className: 'md-del' }, ...mdRenderInlineNodes(node.children, ctx, key, { insideLink })))
+    }
+  })
+  return out
+}
+
+function mdRenderInlineText(text, ctx, keyPrefix) {
+  const lines = String(text ?? '').split('\n')
+  if (lines.length === 1) {
+    return mdRenderInlineNodes(parseMarkdownInline(lines[0]), ctx, keyPrefix)
+  }
+  const out = []
+  lines.forEach((line, i) => {
+    if (i > 0) out.push(ctx.h('br', { key: `${keyPrefix}-br-${i}` }))
+    out.push(...mdRenderInlineNodes(parseMarkdownInline(line), ctx, `${keyPrefix}-l${i}`))
+  })
+  return out
+}
+
+function mdRenderCursor(h, key) {
+  return h('span', { key, className: 'stream-cursor', 'aria-hidden': true })
+}
+
+function mdRenderList(listNode, ctx, keyPrefix, showCursor) {
+  const { h } = ctx
+  const tag = listNode.ordered ? 'ol' : 'ul'
+  const props = listNode.ordered
+    ? { key: keyPrefix, className: 'md-ol', start: listNode.start !== 1 ? listNode.start : undefined }
+    : { key: keyPrefix, className: 'md-ul' }
+  const itemEls = listNode.items.map((item, idx) => {
+    const isLastItem = showCursor && idx === listNode.items.length - 1
+    const itemKey = `${keyPrefix}-li${idx}`
+    const children = []
+    let cursorPlaced = false
+    item.blocks.forEach((blk, bIdx) => {
+      const isLastBlock = isLastItem && bIdx === item.blocks.length - 1
+      if (blk.type === 'p') {
+        children.push(...mdRenderInlineText(blk.text, ctx, `${itemKey}-p${bIdx}`))
+        if (isLastBlock) {
+          children.push(mdRenderCursor(h, `${itemKey}-cur`))
+          cursorPlaced = true
+        }
+      } else {
+        const rendered = mdRenderBlock(blk, ctx, `${itemKey}-b${bIdx}`, isLastBlock)
+        children.push(rendered.el)
+        if (rendered.cursorPlaced) cursorPlaced = true
+      }
+    })
+    if (isLastItem && !cursorPlaced) {
+      children.push(mdRenderCursor(h, `${itemKey}-cur`))
+    }
+    return h('li', { key: itemKey, className: 'md-li' }, ...children)
+  })
+  return { el: h(tag, props, ...itemEls), cursorPlaced: showCursor }
+}
+
+function mdRenderBlock(block, ctx, keyPrefix, showCursor) {
+  const { h } = ctx
+  if (block.type === 'p') {
+    const children = mdRenderInlineText(block.text, ctx, keyPrefix)
+    if (showCursor) children.push(mdRenderCursor(h, `${keyPrefix}-cur`))
+    return { el: h('p', { key: keyPrefix, className: 'md-p' }, ...children), cursorPlaced: showCursor }
+  }
+  if (block.type === 'heading') {
+    const children = mdRenderInlineText(block.text, ctx, keyPrefix)
+    if (showCursor) children.push(mdRenderCursor(h, `${keyPrefix}-cur`))
+    if (block.level <= 3) {
+      return { el: h(`h${block.level}`, { key: keyPrefix, className: `md-h${block.level}` }, ...children), cursorPlaced: showCursor }
+    }
+    return {
+      el: h('p', { key: keyPrefix, className: 'md-p' }, h('strong', { className: 'md-strong' }, ...children)),
+      cursorPlaced: showCursor
+    }
+  }
+  if (block.type === 'code') {
+    const codeChildren = [block.value]
+    if (showCursor) codeChildren.push(mdRenderCursor(h, `${keyPrefix}-cur`))
+    return {
+      el: h('div', { key: keyPrefix, className: 'md-code-block', 'data-lang': block.lang || undefined },
+        block.lang ? h('div', { className: 'md-code-lang' }, block.lang) : null,
+        h('pre', { className: 'md-pre' }, h('code', null, ...codeChildren))
+      ),
+      cursorPlaced: showCursor
+    }
+  }
+  if (block.type === 'table') {
+    const headCells = block.headers.map((cell, cIdx) => {
+      const align = block.aligns[cIdx]
+      return h('th', {
+        key: `${keyPrefix}-th${cIdx}`,
+        style: align ? { textAlign: align } : undefined
+      }, ...mdRenderInlineText(cell, ctx, `${keyPrefix}-th${cIdx}`))
+    })
+    const bodyRows = block.rows.map((row, rIdx) => h('tr', { key: `${keyPrefix}-r${rIdx}` },
+      ...row.map((cell, cIdx) => {
+        const align = block.aligns[cIdx]
+        return h('td', {
+          key: `${keyPrefix}-td${rIdx}-${cIdx}`,
+          style: align ? { textAlign: align } : undefined
+        }, ...mdRenderInlineText(cell, ctx, `${keyPrefix}-td${rIdx}-${cIdx}`))
+      })
+    ))
+    return {
+      el: h('div', { key: keyPrefix, className: 'md-table-wrap' },
+        h('table', { className: 'md-table' },
+          h('thead', null, h('tr', null, ...headCells)),
+          h('tbody', null, ...bodyRows)
+        )
+      ),
+      cursorPlaced: false
+    }
+  }
+  if (block.type === 'list') {
+    return mdRenderList(block, ctx, keyPrefix, showCursor)
+  }
+  if (block.type === 'quote') {
+    let cursorPlaced = false
+    const children = block.blocks.map((child, idx) => {
+      const isLast = showCursor && idx === block.blocks.length - 1
+      const rendered = mdRenderBlock(child, ctx, `${keyPrefix}-q${idx}`, isLast)
+      if (rendered.cursorPlaced) cursorPlaced = true
+      return rendered.el
+    })
+    if (showCursor && !cursorPlaced) {
+      children.push(mdRenderCursor(h, `${keyPrefix}-cur`))
+      cursorPlaced = true
+    }
+    return { el: h('blockquote', { key: keyPrefix, className: 'md-quote' }, ...children), cursorPlaced }
+  }
+  if (block.type === 'hr') {
+    return { el: h('hr', { key: keyPrefix, className: 'md-hr' }), cursorPlaced: false }
+  }
+  return { el: null, cursorPlaced: false }
+}
+
+/**
+ * Render markdown text into a `<div className="p5-md">` React element tree.
+ */
+function renderMarkdown(text, { h, FileLink, memberNames = [], skillTokens = [], streaming = false, tokenizeLine }) {
+  const ctx = { h, FileLink, memberNames, skillTokens, streaming, tokenizeLine }
+  const blocks = parseMarkdownBlocks(text, { streaming })
+  if (blocks.length === 0) {
+    if (streaming) {
+      return h('div', { className: 'p5-md' }, h('p', { className: 'md-p' }, mdRenderCursor(h, 'cursor-only')))
+    }
+    return h('div', { className: 'p5-md' })
+  }
+  let cursorPlaced = false
+  const children = blocks.map((block, idx) => {
+    const isLast = streaming && idx === blocks.length - 1
+    const rendered = mdRenderBlock(block, ctx, `b${idx}`, isLast)
+    if (rendered.cursorPlaced) cursorPlaced = true
+    return rendered.el
+  }).filter(Boolean)
+  if (streaming && !cursorPlaced) {
+    children.push(mdRenderCursor(h, 'cursor-tail'))
+  }
+  return h('div', { className: 'p5-md' }, ...children)
+}
+
 // --- src/client/file-links.js ---
 /**
  * Clickable local-file chips for RichText: icon + short name, reveal on click,
  * context menu matching the @ mention popover look.
  */
+
 
 
 const FILES_API = '/api/p5-bots/files'
@@ -2367,50 +3427,11 @@ function createFileLink(React) {
 }
 
 function createRichText(React) {
-  const { createElement: h, Fragment } = React
+  const { createElement: h } = React
   const FileLink = createFileLink(React)
 
   return function RichText({ text, memberNames, skillTokens = [], streaming = false, tokenizeLine }) {
-    const lines = String(text ?? '').split('\n')
-    const blocks = []
-    let bulletBuf = []
-    const flushBullets = (keyBase) => {
-      if (bulletBuf.length === 0) return
-      blocks.push(h('ul', { key: `ul-${keyBase}` },
-        ...bulletBuf.map((line, i) => h('li', { key: i }, ...renderTokens(tokenizeLine(line, memberNames, skillTokens, { linkify: !streaming }))))
-      ))
-      bulletBuf = []
-    }
-    const renderTokens = (tokens) => tokens.map((tok, i) => {
-      if (tok.kind === 'code') return h('code', { key: i }, tok.text)
-      if (tok.kind === 'mention') return h('span', { key: i, className: 'mention-hl' }, tok.text)
-      if (tok.kind === 'skill') return h('span', { key: i, className: 'skill-token' }, tok.text)
-      if (tok.kind === 'file') return h(FileLink, { key: i, path: tok.path, label: tok.label })
-      if (tok.kind === 'http') {
-        return h('a', {
-          key: i, className: 'http-link', href: tok.href, target: '_blank', rel: 'noreferrer'
-        }, tok.text)
-      }
-      return tok.text
-    })
-    lines.forEach((line, idx) => {
-      const bulletMatch = /^\s*[-*•]\s+(.*)$/.exec(line)
-      if (bulletMatch) {
-        bulletBuf.push(bulletMatch[1])
-        return
-      }
-      flushBullets(idx)
-      const isLast = idx === lines.length - 1
-      blocks.push(h('div', { key: `p-${idx}` },
-        ...renderTokens(tokenizeLine(line, memberNames, skillTokens, { linkify: !streaming })),
-        streaming && isLast ? h('span', { className: 'stream-cursor', 'aria-hidden': true }) : null
-      ))
-    })
-    flushBullets('end')
-    if (streaming && blocks.length === 0) {
-      blocks.push(h('div', { key: 'cursor-only' }, h('span', { className: 'stream-cursor', 'aria-hidden': true })))
-    }
-    return h(Fragment, null, ...blocks)
+    return renderMarkdown(text, { h, FileLink, memberNames, skillTokens, streaming, tokenizeLine })
   }
 }
 
@@ -2804,12 +3825,18 @@ function waitForBotsRuntime() {
   return startupCheck
 }
 
-async function botsJsonFetch(fullUrl, payload, methodOverride) {
+async function botsJsonFetch(fullUrl, payload, methodOverride, { signal } = {}) {
   await waitForBotsRuntime()
+  if (signal?.aborted) {
+    const err = new Error('The operation was aborted.')
+    err.name = 'AbortError'
+    throw err
+  }
   const method = methodOverride ?? (payload !== undefined ? 'POST' : 'GET')
   const res = await fetch(fullUrl, {
     method,
     credentials: 'same-origin',
+    ...(signal ? { signal } : {}),
     ...(payload !== undefined
       ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
       : {})
@@ -2823,7 +3850,12 @@ async function botsJsonFetch(fullUrl, payload, methodOverride) {
   return data
 }
 
-function createBotsStore() {
+function createBotsStore(options = {}) {
+  const refreshMinIntervalMs = Number.isFinite(options?.refreshMinIntervalMs)
+    ? Math.max(0, options.refreshMinIntervalMs)
+    : 250
+  const nowFn = typeof options?.now === 'function' ? options.now : () => Date.now()
+
   let state = {
     chatState: null,
     rosterBots: null,
@@ -2857,8 +3889,30 @@ function createBotsStore() {
   let rafId = 0
   let initialized = false
   let requestSeq = 0
+  let activeEventRefresh = null
+  let eventRefreshToken = 0
+  let refreshDirty = false
+  let refreshUrgentPending = false
+  let refreshTimer = null
+  let lastRefreshStart = null
   const orderSubmitted = { groups: 0, bots: 0 }
   const orderConfirmed = { groups: 0, bots: 0 }
+
+  function clearScheduledRefresh() {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+    refreshDirty = false
+    refreshUrgentPending = false
+  }
+
+  function abortActiveEventRefresh() {
+    if (!activeEventRefresh) return
+    const prev = activeEventRefresh
+    activeEventRefresh = null
+    prev.controller.abort()
+  }
 
   function emit() {
     for (const fn of listeners) fn()
@@ -2881,6 +3935,7 @@ function createBotsStore() {
     }
     streamInstance = snap?.streamInstance
     const next = { ...streamTexts }
+    const activeRunningIds = new Set()
     for (const turn of snap?.active?.turns ?? []) {
       const id = turn.operationId
       if (turn.status !== 'running') {
@@ -2889,10 +3944,18 @@ function createBotsStore() {
         delete pendingStreams[id]
         continue
       }
+      activeRunningIds.add(id)
       const revision = turn.streamRevision ?? 0
       if (revision >= (textRevisions[id] ?? 0)) {
         next[id] = turn.streamText ?? ''
         textRevisions[id] = revision
+      }
+    }
+    for (const id of Object.keys(next)) {
+      if (!activeRunningIds.has(id)) {
+        delete next[id]
+        delete textRevisions[id]
+        delete pendingStreams[id]
       }
     }
     streamTexts = next
@@ -2900,6 +3963,43 @@ function createBotsStore() {
   }
 
   let paintedRevision = -1
+
+  function isActiveTurnStatus(status) {
+    return status === 'running' || status === 'queued'
+  }
+
+  function handoffKey(handoff) {
+    return handoff?.id ?? `${handoff?.messageSequence}-${handoff?.hop}`
+  }
+
+  function mergeTurns(olderTurns = [], newerTurns = []) {
+    const newerById = new Map()
+    for (const turn of newerTurns) {
+      if (turn?.operationId) newerById.set(turn.operationId, turn)
+    }
+    const keptOlder = []
+    const seenOlder = new Set()
+    for (const turn of olderTurns) {
+      const id = turn?.operationId
+      if (!id || newerById.has(id) || seenOlder.has(id)) continue
+      seenOlder.add(id)
+      keptOlder.push(turn)
+    }
+    return [...keptOlder, ...newerTurns]
+  }
+
+  function mergeHandoffs(olderHandoffs = [], newerHandoffs = []) {
+    const newerKeys = new Set(newerHandoffs.map(handoffKey))
+    const keptOlder = []
+    const seenOlder = new Set()
+    for (const handoff of olderHandoffs) {
+      const key = handoffKey(handoff)
+      if (newerKeys.has(key) || seenOlder.has(key)) continue
+      seenOlder.add(key)
+      keptOlder.push(handoff)
+    }
+    return [...keptOlder, ...newerHandoffs]
+  }
 
   function keepLoadedMessages(next) {
     const previous = state.chatState?.active
@@ -2910,10 +4010,26 @@ function createBotsStore() {
     const before = previous?.messages
     if (!sameOpening || !active?.hasMore || !firstRecent || !before?.length ||
         before.at(-1).sequence < firstRecent) return next
-    // A fresh SSE/HTTP tail slides forward. Retain the already-read portion of this opening.
+    // A fresh SSE/HTTP tail slides forward. Retain the already-read portion of this opening,
+    // including older turns and handoffs loaded via GET /messages so slim /state does not drop them.
     const earlier = before.filter(message => message.sequence < firstRecent)
     if (!earlier.length) return next
-    return { ...next, active: { ...active, messages: [...earlier, ...active.messages], hasMore: previous.hasMore } }
+    const newerTurnIds = new Set((active.turns ?? []).map(turn => turn?.operationId).filter(Boolean))
+    // Fresh /state includes all currently queued/running turns per contract; drop stale active turns that vanished.
+    const earlierTurns = (previous.turns ?? []).filter(turn =>
+      turn?.operationId && !newerTurnIds.has(turn.operationId) && !isActiveTurnStatus(turn.status)
+    )
+    const earlierHandoffs = (previous.handoffs ?? []).filter(h => (h?.messageSequence ?? Infinity) < firstRecent)
+    return {
+      ...next,
+      active: {
+        ...active,
+        messages: [...earlier, ...active.messages],
+        turns: mergeTurns(earlierTurns, active.turns ?? []),
+        handoffs: mergeHandoffs(earlierHandoffs, active.handoffs ?? []),
+        hasMore: previous.hasMore
+      }
+    }
   }
 
   function orderSeen() {
@@ -2928,14 +4044,22 @@ function createBotsStore() {
     return { groups: pick('groups'), bots: pick('bots') }
   }
 
-  async function refreshChatState(targetId) {
+  async function fetchChatState(targetId, { fromEvent = false, signal } = {}) {
+    const gid = targetId !== undefined ? targetId : state.activeTargetId
+    // Reject stale-group callbacks before touching requestSeq, timers, or in-flight event refreshes.
+    if (gid && state.activeTargetId && gid !== state.activeTargetId) return null
+    if (!fromEvent) {
+      clearScheduledRefresh()
+      abortActiveEventRefresh()
+      lastRefreshStart = nowFn()
+    }
     const reqId = ++requestSeq
     const seenOrder = orderSeen()
-    const gid = targetId !== undefined ? targetId : state.activeTargetId
     const query = gid ? `?groupId=${encodeURIComponent(gid)}` : ''
     try {
-      const raw = await botsJsonFetch(BOTS_CHAT_API + '/state' + query)
-      if (reqId !== requestSeq) return null
+      const raw = await botsJsonFetch(BOTS_CHAT_API + '/state' + query, undefined, undefined, { signal })
+      if (signal?.aborted || reqId !== requestSeq) return null
+      if (gid && state.activeTargetId && gid !== state.activeTargetId) return null
       const next = keepLoadedMessages(normalizeChatSnapshot(raw))
       if (next) next.sidebarOrder = fresherSidebarOrder(next.sidebarOrder, seenOrder)
       const nextActiveId = gid && next.active?.group?.id === gid
@@ -2950,12 +4074,82 @@ function createBotsStore() {
       mergeStreamTextsFromSnapshot(next)
       return next
     } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') return null
       if (reqId !== requestSeq) return null
       if (error.status === 404) {
         setState({ chatAvailable: false, connected: false })
         return null
       }
       throw error
+    }
+  }
+
+  function refreshChatState(targetId) {
+    return fetchChatState(targetId, { fromEvent: false })
+  }
+
+  function runScheduledEventRefresh() {
+    refreshTimer = null
+    const elapsed = lastRefreshStart !== null ? nowFn() - lastRefreshStart : refreshMinIntervalMs
+    const wait = Math.max(0, refreshMinIntervalMs - elapsed)
+    if (wait > 0) {
+      if (eventSource && (refreshDirty || refreshUrgentPending)) {
+        refreshTimer = setTimeout(runScheduledEventRefresh, wait)
+      }
+      return
+    }
+    if (activeEventRefresh) {
+      if (!refreshUrgentPending) return
+      abortActiveEventRefresh()
+    }
+    refreshDirty = false
+    refreshUrgentPending = false
+    const controller = new AbortController()
+    const token = ++eventRefreshToken
+    activeEventRefresh = { token, controller }
+    lastRefreshStart = nowFn()
+    void fetchChatState(state.activeTargetId, { fromEvent: true, signal: controller.signal })
+      .catch(() => {})
+      .finally(() => {
+        if (activeEventRefresh?.token !== token) return
+        activeEventRefresh = null
+        if ((refreshDirty || refreshUrgentPending) && eventSource) {
+          const nextWait = Math.max(0, refreshMinIntervalMs - (nowFn() - lastRefreshStart))
+          if (refreshTimer === null) {
+            refreshTimer = setTimeout(runScheduledEventRefresh, nextWait)
+          }
+        }
+      })
+  }
+
+  function scheduleEventRefresh({ urgent = false } = {}) {
+    refreshDirty = true
+    if (urgent) refreshUrgentPending = true
+    const elapsed = lastRefreshStart !== null ? nowFn() - lastRefreshStart : refreshMinIntervalMs
+    const wait = Math.max(0, refreshMinIntervalMs - elapsed)
+    if (activeEventRefresh) {
+      if (!refreshUrgentPending) return
+      if (wait === 0) {
+        if (refreshTimer !== null) {
+          clearTimeout(refreshTimer)
+          refreshTimer = null
+        }
+        runScheduledEventRefresh()
+      } else if (refreshTimer === null) {
+        refreshTimer = setTimeout(runScheduledEventRefresh, wait)
+      }
+      return
+    }
+    if (wait === 0) {
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+      runScheduledEventRefresh()
+      return
+    }
+    if (refreshTimer === null) {
+      refreshTimer = setTimeout(runScheduledEventRefresh, wait)
     }
   }
 
@@ -2973,6 +4167,8 @@ function createBotsStore() {
   }
 
   function closeStream() {
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
     if (eventSource) {
       eventSource.close()
       eventSource = null
@@ -3025,7 +4221,10 @@ function createBotsStore() {
         return
       }
       if (msg.type === 'snapshot') {
-        const snap = keepLoadedMessages(normalizeChatSnapshot(msg.payload))
+        const incoming = normalizeChatSnapshot(msg.payload)
+        const incomingId = incoming?.active?.group?.id ?? incoming?.activeGroupId ?? null
+        if (state.activeTargetId && incomingId && incomingId !== state.activeTargetId) return
+        const snap = keepLoadedMessages(incoming)
         if (snap) snap.sidebarOrder = fresherSidebarOrder(snap.sidebarOrder, seenOrder)
         setState({
           chatState: snap,
@@ -3043,7 +4242,7 @@ function createBotsStore() {
         if (!rafId) rafId = requestAnimationFrame(flushRaf)
         return
       }
-      void refreshChatState(state.activeTargetId).catch(() => {})
+      scheduleEventRefresh({ urgent: msg.type === 'approval' })
     }
 
     es.onerror = () => {
@@ -3087,12 +4286,17 @@ function createBotsStore() {
   }
 
   function setActiveTarget(targetId) {
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
+    requestSeq += 1
     setState({ activeTargetId: targetId, chatOpenRevision: state.chatOpenRevision + 1 })
     ensureStream(true)
     return refreshChatState(targetId)
   }
 
   async function openGroup(groupId, layout) {
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
     requestSeq += 1
     setState({ activeTargetId: groupId, chatOpenRevision: state.chatOpenRevision + 1 })
     ensureStream(true)
@@ -3102,6 +4306,8 @@ function createBotsStore() {
 
   async function openDm(botId, layout) {
     const dmId = dmIdForBot(botId)
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
     requestSeq += 1
     setState({ activeTargetId: dmId, chatOpenRevision: state.chatOpenRevision + 1 })
     layout?.selectPanel?.('dsh-p5-bots-chat')
@@ -3204,17 +4410,30 @@ function createBotsStore() {
     return res
   }
 
-  function mergeOlderMessages(groupId, olderMessages, hasMore) {
+  function mergeOlderMessages(groupId, olderMessages, hasMore, olderTurns = [], olderHandoffs = []) {
     const cur = state.chatState
     if (!cur?.active || cur.active.group?.id !== groupId) return
     const seen = new Set(cur.active.messages.map((m) => m.sequence))
-    const older = olderMessages.filter(message => !seen.has(message.sequence))
-    if (!older.length && hasMore) return
+    const older = (olderMessages ?? []).filter(message => !seen.has(message.sequence))
+    const currentTurnIds = new Set((cur.active.turns ?? []).map(turn => turn?.operationId).filter(Boolean))
+    // Never let an older page resurrect a stale queued/running status absent from current /state.
+    const safeOlderTurns = (olderTurns ?? []).filter(turn =>
+      turn?.operationId && !currentTurnIds.has(turn.operationId) && !isActiveTurnStatus(turn.status)
+    )
+    const nextTurns = safeOlderTurns.length ? mergeTurns(safeOlderTurns, cur.active.turns ?? []) : (cur.active.turns ?? [])
+    const nextHandoffs = olderHandoffs?.length ? mergeHandoffs(olderHandoffs, cur.active.handoffs ?? []) : (cur.active.handoffs ?? [])
+    if (!older.length && hasMore && nextTurns === cur.active.turns && nextHandoffs === cur.active.handoffs) return
     const merged = [...older, ...cur.active.messages]
     setState({
       chatState: {
         ...cur,
-        active: { ...cur.active, messages: merged, hasMore: cur.active.hasMore && hasMore }
+        active: {
+          ...cur.active,
+          messages: merged,
+          turns: nextTurns,
+          handoffs: nextHandoffs,
+          hasMore: cur.active.hasMore && hasMore
+        }
       }
     })
   }
@@ -4493,6 +5712,8 @@ const CHAT_CSS = `
 /* 原创漫画气泡 */
 [data-p5-bots] .comic-bubble {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   background: var(--ink-deep);
   border: var(--border-w) solid var(--ivory);
   color: var(--ivory);
@@ -4623,17 +5844,204 @@ const CHAT_CSS = `
   text-underline-offset: 2px;
 }
 
-[data-p5-bots] .comic-bubble code {
+[data-p5-bots] .comic-bubble :not(pre) > code,
+[data-p5-bots] .p5-md :not(pre) > code {
   font-family: var(--font-mono);
   background: var(--ink-2);
-  padding: 1px 4px;
+  border: 1px solid var(--line-subtle);
+  padding: 1px 5px;
   color: var(--ivory);
-  font-size: 13px;
+  font-size: 0.92em;
 }
 
 [data-p5-bots] .comic-bubble ul {
   margin: var(--sp-2) 0;
   padding-left: var(--sp-4);
+}
+
+/* 群聊 GFM Markdown 排版（无主题方框气泡与 TaskPane 默认基线） */
+[data-p5-bots] .p5-md {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.65;
+}
+
+[data-p5-bots] .p5-md > :first-child { margin-top: 0; }
+[data-p5-bots] .p5-md > :last-child { margin-bottom: 0; }
+
+[data-p5-bots] .p5-md .md-p {
+  margin: 0 0 0.65em;
+}
+
+[data-p5-bots] .p5-md .md-h1,
+[data-p5-bots] .p5-md .md-h2,
+[data-p5-bots] .p5-md .md-h3 {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--white);
+}
+
+[data-p5-bots] .p5-md .md-h1 {
+  margin: 1.05em 0 0.45em;
+  font-size: 1.32em;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+[data-p5-bots] .p5-md .md-h2 {
+  margin: 0.95em 0 0.4em;
+  font-size: 1.18em;
+  font-weight: 800;
+  line-height: 1.4;
+}
+
+[data-p5-bots] .p5-md .md-h3 {
+  margin: 0.85em 0 0.35em;
+  font-size: 1.06em;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+[data-p5-bots] .p5-md .md-strong {
+  font-weight: 800;
+  color: var(--white);
+}
+
+[data-p5-bots] .p5-md .md-em {
+  font-style: italic;
+}
+
+[data-p5-bots] .p5-md .md-del {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+[data-p5-bots] .p5-md .md-ul,
+[data-p5-bots] .p5-md .md-ol {
+  margin: 0.55em 0;
+  padding-left: 1.5em;
+}
+
+[data-p5-bots] .p5-md .md-ul { list-style-type: disc; }
+[data-p5-bots] .p5-md .md-ul .md-ul { list-style-type: circle; }
+[data-p5-bots] .p5-md .md-ul .md-ul .md-ul { list-style-type: square; }
+[data-p5-bots] .p5-md .md-ol { list-style-type: decimal; }
+
+[data-p5-bots] .p5-md .md-li {
+  margin: 0.22em 0;
+}
+
+[data-p5-bots] .p5-md .md-li > .md-ul,
+[data-p5-bots] .p5-md .md-li > .md-ol {
+  margin: 0.25em 0 0.2em;
+}
+
+[data-p5-bots] .p5-md .md-quote {
+  margin: 0.65em 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--crimson);
+  background: var(--ink-1);
+  color: var(--text-secondary);
+}
+
+[data-p5-bots] .p5-md .md-quote > :first-child { margin-top: 0; }
+[data-p5-bots] .p5-md .md-quote > :last-child { margin-bottom: 0; }
+
+[data-p5-bots] .p5-md .md-hr {
+  border: 0;
+  border-top: 1px solid var(--line-strong);
+  margin: 0.85em 0;
+}
+
+[data-p5-bots] .p5-md .md-table-wrap {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.7em 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+[data-p5-bots] .p5-md .md-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: normal;
+  word-break: normal;
+  background: var(--ink-1);
+  color: var(--ivory);
+}
+
+[data-p5-bots] .p5-md .md-table th,
+[data-p5-bots] .p5-md .md-table td {
+  border: 1px solid var(--line-strong);
+  padding: 6px 10px;
+  vertical-align: top;
+  text-align: left;
+  min-width: 5.5em;
+}
+
+[data-p5-bots] .p5-md .md-table thead th {
+  background: var(--ink-2);
+  color: var(--white);
+  font-weight: 700;
+}
+
+[data-p5-bots] .p5-md .md-table :not(pre) > code {
+  white-space: nowrap;
+}
+
+[data-p5-bots] .p5-md .md-code-block {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0.7em 0;
+  background: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--crimson);
+}
+
+[data-p5-bots] .p5-md .md-code-lang {
+  padding: 3px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--ink-1);
+  border-bottom: 1px solid var(--line-subtle);
+  letter-spacing: 0.03em;
+}
+
+[data-p5-bots] .p5-md .md-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  color: var(--ivory);
+  background: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+[data-p5-bots] .p5-md .md-pre code {
+  display: inline-block;
+  min-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  white-space: inherit;
 }
 
 [data-p5-bots] .stream-cursor {
@@ -4823,6 +6231,154 @@ const CHAT_CSS = `
   text-align: right;
 }
 
+/* P5 theme comic bubble. Applied only while the installed theme publishes --p5-reference-bubble
+   (same detection as the avatars); the artwork is read at runtime and never bundled. Parameters
+   follow the theme: border-image slice 52 38 26 43 fill / width 32px 23px 16px 27px / outset 0 stretch. */
+[data-p5-bots] .comic-bubble.is-themed {
+  isolation: isolate;
+  /* wide enough for the name tag, which hangs on the top corner */
+  min-width: 8.5em;
+  min-height: 50px;
+  margin-top: 4px;
+  padding: 14px 29px 14px 16px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  line-height: 1.65;
+}
+
+[data-p5-bots] .comic-bubble.is-themed.comic-bubble-owner {
+  padding: 14px 16px 14px 29px;
+}
+
+[data-p5-bots] .comic-bubble.is-themed::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -1px -3px -2px -17px;
+  background: transparent;
+  border: 0 solid transparent;
+  border-image: var(--p5-reference-bubble) 52 38 26 43 fill / 32px 23px 16px 27px / 0 stretch;
+  pointer-events: none;
+}
+
+[data-p5-bots] .comic-bubble.is-themed.comic-bubble-owner::before {
+  inset: -1px -17px -2px -3px;
+  transform: scaleX(-1);
+}
+
+[data-p5-bots] .comic-bubble.is-themed .comic-bubble-tail-left,
+[data-p5-bots] .comic-bubble.is-themed .comic-bubble-tail-right { display: none; }
+
+[data-p5-bots] .comic-bubble.is-themed .comic-speaker-chip {
+  display: block;
+  position: absolute;
+  z-index: 1;
+  top: -10px;
+  height: 16px;
+  margin: 0;
+  padding: 0 9px;
+  border: 0;
+  background: #fff9ec;
+  color: #111014;
+  clip-path: polygon(4px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+  font: italic 900 10px/16px "Arial Black", "Segoe UI", sans-serif;
+  letter-spacing: .12em;
+  white-space: nowrap;
+  transform: rotate(-2deg);
+}
+
+[data-p5-bots] .comic-bubble.is-themed .comic-speaker-chip.is-bot { left: 13px; }
+
+[data-p5-bots] .comic-bubble.is-themed .comic-speaker-chip.is-you {
+  right: 13px;
+  left: auto;
+  background: #ac0a2b;
+  color: #fffaf2;
+  transform: rotate(2deg);
+}
+
+[data-p5-bots] .comic-bubble.is-themed .msg-meta-time { margin-top: 4px; color: #d7c8bf; }
+
+/* P5 主题漫画气泡下的 GFM 配色（复用主题 transcript.css 色板，保证清晰对比度） */
+[data-p5-bots] .comic-bubble.is-themed .p5-md {
+  color: #fffaf4;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-h1,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-h2,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-h3,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-strong {
+  color: #fffaf4;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .http-link {
+  color: #ffb5b9;
+}
+
+[data-p5-bots] .comic-bubble.is-themed.comic-bubble-owner .http-link {
+  color: #fff3c8;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md :not(pre) > code,
+[data-p5-bots] .comic-bubble.is-themed :not(pre) > code {
+  color: #ffd1a7;
+  background: #32272c;
+  border-color: #594e53;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-quote {
+  border-left-color: #cf2944;
+  background: #211f25;
+  color: #e9ded9;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-hr {
+  border-top-color: #706066;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table-wrap,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-pre {
+  scrollbar-color: #706066 transparent;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table {
+  background: #211f25;
+  color: #fffaf4;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table th,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table td {
+  border-color: #706066;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table thead th {
+  background: #362c33;
+  color: #fff6e9;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-code-block {
+  background: #211f25;
+  border-color: #594e53;
+  border-left: 3px solid #cf2944;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-code-lang {
+  background: #362c33;
+  color: #fff6e9;
+  border-bottom-color: #706068;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-pre {
+  color: #f4eee1;
+}
+
+[data-p5-bots] .turn-ended-time {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 [data-p5-bots] .msg-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -4861,6 +6417,7 @@ const CHAT_CSS = `
 /* 回合卡 */
 [data-p5-bots] .turn-card {
   position: relative;
+  min-width: 0;
   background: var(--ink-1);
   border: var(--border-w) solid var(--line-subtle);
   padding: var(--sp-4);
@@ -5126,7 +6683,7 @@ const CHAT_CSS = `
 }
 [data-p5-bots] .turn-process-text.is-reasoning { font-size: 12px; opacity: .6; }
 [data-p5-bots] .turn-process-note { font-size: 12px; color: var(--text-secondary); }
-[data-p5-bots] .turn-bubble-wrap { padding-top: 10px; padding-left: var(--sp-4); }
+[data-p5-bots] .turn-bubble-wrap { min-width: 0; max-width: 100%; padding-top: 10px; padding-left: var(--sp-4); }
 [data-p5-bots] .turn-bubble-wrap .comic-bubble { max-width: 92%; }
 
 /* 接力分隔线 */
@@ -7684,8 +9241,11 @@ function createTaskPane(React, { ChatModelBadge, store, RichText = null }) {
           avatar(task.assigneeId, task.assigneeName),
           h('strong', null, '负责人：' + (bot?.name ?? task.assigneeName))),
         h('dl', { className: 'task-description' },
-          h('dt', null, '怎样算做完'), h('dd', null, rich(task.doneMeans)),
-          task.description && h(React.Fragment, null, h('dt', null, '说明'), h('dd', null, rich(task.description)))),
+          task.partial
+            ? h('dd', { className: 'task-muted' }, '正在读取任务详情…')
+            : h(React.Fragment, null,
+                h('dt', null, '怎样算做完'), h('dd', null, rich(task.doneMeans)),
+                task.description && h(React.Fragment, null, h('dt', null, '说明'), h('dd', null, rich(task.description))))),
         question && h('div', { className: 'task-question' },
           h('span', { className: 'task-muted' }, task.assigneeName + ' 在等你回答'),
           h('p', null, question.text),
@@ -7851,12 +9411,17 @@ function createTaskPane(React, { ChatModelBadge, store, RichText = null }) {
     const section = (label, list, attrs = {}) => list.length ? h('section', { className: 'task-section', ...attrs },
       h('h3', null, label, h('small', null, list.length)), ...list) : null
 
+    const activeDetail = detail?.task?.number === selected ? detail : null
+    const detailTask = activeDetail?.task && (
+      selectedTask?.partial || !selectedTask || (activeDetail.task.updatedSequence ?? 0) >= (selectedTask.updatedSequence ?? 0)
+    ) ? activeDetail.task : (selectedTask ?? activeDetail?.task)
+
     return h('aside', { className: 'task-pane', 'aria-label': '群任务栏', ref: panelRef,
       onKeyDown(event) { if (event.key === 'Escape') menu ? setMenu('') : selected ? selectTask(null) : closePanel() }
-    }, selected && (detail?.task?.number === selected || selectedTask)
+    }, selected && detailTask
       ? h(TaskDetail, {
-          key: selected, task: selectedTask ?? detail.task, events: detail?.task?.number === selected ? detail.events : [],
-          now, avatar, bot: bots.get((selectedTask ?? detail?.task)?.assigneeId),
+          key: selected, task: detailTask, events: activeDetail ? activeDetail.events : [],
+          now, avatar, bot: bots.get(detailTask?.assigneeId),
           onBack: () => selectTask(null), onClose: () => selectTask(null), onJump, mutate, busy, problem
         })
       : h(React.Fragment, null,
@@ -8169,7 +9734,7 @@ function readChatFileAsBase64(file) {
 function createTurnProcess(React, readProcess = (groupId, operationId) =>
   botsJsonFetch(`${BOTS_CHAT_API}/turn-process?${new URLSearchParams({ groupId, operationId })}`)) {
   const { createElement: h, useState, useEffect } = React
-  return function TurnProcess({ groupId, operationId, tools, running, settled }) {
+  return function TurnProcess({ groupId, operationId, tools = [], toolSummary = null, running, settled }) {
     const [open, setOpen] = useState(false)
     const [result, setResult] = useState(null)
     useEffect(() => {
@@ -8177,17 +9742,30 @@ function createTurnProcess(React, readProcess = (groupId, operationId) =>
       let active = true
       setResult(null)
       readProcess(groupId, operationId).then(
-        data => { if (active) setResult({ entries: data.entries }) },
+        data => {
+          if (active) {
+            setResult({
+              entries: data.entries,
+              tools: Array.isArray(data.tools) ? data.tools : null
+            })
+          }
+        },
         () => { if (active) setResult({ failed: true }) }
       )
       return () => { active = false }
     }, [open, settled, groupId, operationId])
 
-    if (!settled && !tools.length) return null
-    const summary = summarizeTools(tools, running)
-    const heading = settled ? ['过程', tools.length ? summary.text : ''].filter(Boolean).join(' · ') : summary.text
+    const toolList = Array.isArray(tools) ? tools : []
+    const stepTools = settled && Array.isArray(result?.tools) ? result.tools : toolList
+    const hasSummary = settled && toolSummary && typeof toolSummary === 'object'
+    const summary = hasSummary
+      ? { text: toolSummary.count > 0 ? (toolSummary.text ?? '') : '', failed: Boolean(toolSummary.failed) }
+      : summarizeTools(toolList, running)
+    const hasAnyTools = hasSummary ? toolSummary.count > 0 : toolList.length > 0
+    if (!settled && !toolList.length) return null
+    const heading = settled ? ['过程', hasAnyTools ? summary.text : ''].filter(Boolean).join(' · ') : summary.text
     const entries = settled ? result?.entries : []
-    const byId = new Map(tools.map(step => [step.callId, step]))
+    const byId = new Map(stepTools.map(step => [step.callId, step]))
     function toolRow(step, key) {
       if (!step) return h('div', { key, className: 'tool-step', 'data-process-kind': 'tool' }, '工具调用')
       const autoAllowed = step.autoAllowed || step.status === 'auto-allowed'
@@ -8219,7 +9797,7 @@ function createTurnProcess(React, readProcess = (groupId, operationId) =>
           const label = entry.kind === 'reasoning' ? (entry.form === 'summary' ? '摘要' : '原文') : '过程话'
           return h('div', { key: index, className: `turn-process-text is-${entry.kind}`, 'data-process-kind': entry.kind },
             h('strong', null, label), h('div', null, entry.text))
-        }) : tools.map(step => toolRow(step, step.callId)))
+        }) : stepTools.map(step => toolRow(step, step.callId)))
       ))
   }
 }
@@ -8246,7 +9824,7 @@ function createChatView(React, deps = {}) {
   const {
     createElement: h, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
   } = React
-  const { store, layout, ResizeKit, ChatModelBadge, ChatModelSettings } = deps
+  const { store, layout, ResizeKit, ChatModelBadge, ChatModelSettings, onRender } = deps
   const RichText = createRichText(React)
   const HandoffFileLink = createFileLink(React)
   const SessionChangeDialog = createSessionChangeDialog(React)
@@ -8459,9 +10037,22 @@ function createChatView(React, deps = {}) {
     )
   }
 
-  const OwnerBubble = memo(function OwnerBubble({ message, memberNames, jokerAvatar }) {
+  function RunningElapsed({ startedAt }) {
+    const [tickNow, setTickNow] = useState(() => Date.now())
+    useEffect(() => {
+      const id = setInterval(() => setTickNow(Date.now()), 1000)
+      return () => clearInterval(id)
+    }, [startedAt])
+    onRender?.('running-elapsed', startedAt)
+    const elapsed = formatElapsed(startedAt, null, tickNow)
+    return elapsed ? h('span', { className: 'turn-elapsed' }, `已工作 ${elapsed}`) : null
+  }
+
+  const OwnerBubble = memo(function OwnerBubble({ message, memberNames, jokerAvatar, themeBubble, now }) {
+    onRender?.('owner-bubble', message?.sequence)
+    const sentAt = formatTimeClock(message.createdAt, now)
     return h('div', { className: 'owner-row', 'data-msg-seq': message.sequence },
-      h('div', { className: 'comic-bubble comic-bubble-owner' },
+      h('div', { className: bubbleClass('comic-bubble comic-bubble-owner', themeBubble) },
         h('span', { className: 'comic-speaker-chip is-you' }, '团长 · ' + jokerName),
         h('svg', { className: 'comic-bubble-tail-right', viewBox: '0 0 14 18', 'aria-hidden': true },
           h('polygon', { points: '0,2 14,0 0,16', fill: '#f4efe2' }),
@@ -8477,7 +10068,7 @@ function createChatView(React, deps = {}) {
             : h('a', { key: att.id, className: 'att-chip', href: att.url, download: att.name }, '📎 ', att.name)
           )
         ),
-        h('div', { className: 'msg-meta-time' }, formatTimeClock(message.createdAt))
+        sentAt && h('div', { className: 'msg-meta-time' }, sentAt)
       ),
       renderJokerAvatar(h, jokerAvatar)
     )
@@ -8490,18 +10081,20 @@ function createChatView(React, deps = {}) {
     bot,
     portraitIndex,
     themePortraits,
+    themeBubble,
     memberNames,
     now,
     isDm,
     groupId,
     botLoad,
-    sessionTurns,
+    round,
     globalDefault,
     retrySource,
     onStopBot,
     onRetry,
     onQuickMention
   }) {
+    onRender?.('turn-card', turn?.operationId ?? message?.sequence, turn?.status ?? 'completed')
     const [retrying, setRetrying] = useState(false)
     const [loadTipOpen, setLoadTipOpen] = useState(false)
     const status = turn?.status ?? 'completed'
@@ -8514,10 +10107,13 @@ function createChatView(React, deps = {}) {
     const bodyText = isRunning ? (streamText ?? turn?.streamText ?? '') : (message?.text ?? turn?.streamText ?? '')
     const tools = turn?.tools ?? []
     const settled = status === 'completed' || status === 'quiet' || status === 'error' || status === 'stopped'
-    const elapsed = formatElapsed(turn?.startedAt, isRunning ? null : turn?.endedAt, now)
+    const elapsed = isRunning ? '' : formatElapsed(turn?.startedAt, turn?.endedAt, now)
+    const hasBubble = Boolean(bodyText || isRunning)
+    // Finished time: the turn's endedAt, else this reply's createdAt; old rows have neither and stay blank.
+    const endedClock = isRunning || isQueued ? '' : formatTimeClock(turn?.endedAt ?? message?.createdAt, now)
     const contextView = contextOccupancy(turn?.usage, {
       runtime: turn?.model?.runtime ?? bot?.selection?.runtime,
-      round: sessionRound(sessionTurns, turn),
+      round,
       override: bot?.contextLimit,
       globalDefault
     })
@@ -8547,10 +10143,13 @@ function createChatView(React, deps = {}) {
         bot?.permission === 'full-access' && h(FullAccessBadge),
         h(ModelBadge, { bot, model: turn?.model }),
         h(StatusBadge, { status, label: status === 'completed' ? '已完成' : undefined }),
+        !hasBubble && endedClock && h('span', { className: 'turn-ended-time', title: '结束时间' }, endedClock),
         isQueued && load.waitingText && h('span', {
           className: 'turn-elapsed', 'data-turn-waiting': botId ?? '', title: load.tooltip
         }, load.waitingText),
-        elapsed && h('span', { className: 'turn-elapsed' }, isRunning ? `已工作 ${elapsed}` : `用时 ${elapsed}`),
+        isRunning
+          ? (turn?.startedAt != null && h(RunningElapsed, { startedAt: turn.startedAt }))
+          : (elapsed && h('span', { className: 'turn-elapsed' }, `用时 ${elapsed}`)),
         h(TurnUsageBadge, { usage: turn?.usage, runtime: turn?.model?.runtime ?? bot?.selection?.runtime }),
         h(ContextUsage, { view: contextView })
       ),
@@ -8580,7 +10179,8 @@ function createChatView(React, deps = {}) {
       turn.retriedBy && h('span', null, '已重试')),
     turn?.noPublicReply === true && h('div', { className: 'turn-process-note' }, '无公开回复'),
     turn?.operationId && h(TurnProcess, {
-      key: `${groupId}:${turn.operationId}`, groupId, operationId: turn.operationId, tools, running: isRunning, settled
+      key: `${groupId}:${turn.operationId}`, groupId, operationId: turn.operationId,
+      tools, toolSummary: turn?.toolSummary ?? null, running: isRunning, settled
     }),
     isQueued && h('div', { style: { fontSize: '13px', color: 'var(--text-secondary)' } },
       '排队等待上一回合完成后自动开始…'
@@ -8592,13 +10192,14 @@ function createChatView(React, deps = {}) {
       '本回合已由 Joker 停止。'
     ),
     (bodyText || isRunning) && h('div', { className: 'turn-bubble-wrap' },
-      h('div', { className: 'comic-bubble' },
+      h('div', { className: bubbleClass('comic-bubble', themeBubble) },
         h('span', { className: 'comic-speaker-chip is-bot' }, isRunning ? `${name} · 流式输出` : name),
         h('svg', { className: 'comic-bubble-tail-left', viewBox: '0 0 14 18', 'aria-hidden': true },
           h('polygon', { points: '14,2 0,0 14,16', fill: '#f4efe2' }),
           h('polygon', { points: '14,4 4,3 14,13', fill: '#110e15' })
         ),
-        h(BoundRichText, { text: bodyText, memberNames, streaming: isRunning })
+        h(BoundRichText, { text: bodyText, memberNames, streaming: isRunning }),
+        endedClock && h('div', { className: 'msg-meta-time' }, endedClock)
       )
     ),
     contextView.known && h('span', {
@@ -8686,9 +10287,32 @@ function createChatView(React, deps = {}) {
     )
   }
 
-  return function ChatView() {
-    const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
-    const streamTexts = useSyncExternalStore(store.subscribeStreams, store.getStreamTexts, store.getStreamTexts)
+  const ChatComposer = memo(function ChatComposer({
+    group,
+    groupId,
+    isDm,
+    dmBot,
+    dmBotId,
+    dmName,
+    members,
+    botsById,
+    portraitMap,
+    themePortraits,
+    memberStates,
+    botLoad,
+    composerHeight,
+    effortOverrides,
+    modelPicker,
+    modelToggleRef,
+    modelPickerRef,
+    openModelPicker,
+    closeModelPicker,
+    setModelPicker,
+    onReplyModeChange,
+    onStopAll,
+    onError,
+    apiRef
+  }) {
     const [cursorPos, setCursorPos] = useState(0)
     const [mentionIndex, setMentionIndex] = useState(0)
     const [mentionDismissed, setMentionDismissed] = useState(false)
@@ -8697,104 +10321,17 @@ function createChatView(React, deps = {}) {
     const [skillCatalog, setSkillCatalog] = useState(null)
     const [skillLoading, setSkillLoading] = useState(false)
     const [selectedCliCommand, setSelectedCliCommand] = useState(null)
-    const [errorText, setErrorText] = useState('')
-    const [loadingMore, setLoadingMore] = useState(false)
-    const [rightOpen, setRightOpen] = useState(true)
-    const [mobileTaskOpen, setMobileTaskOpen] = useState(false)
-    const [selectedTask, setSelectedTask] = useState(null)
-    const [focusedApproval, setFocusedApproval] = useState(null)
-    const [expandedWork, setExpandedWork] = useState(null)
-    const [modelPicker, setModelPicker] = useState(null)
-    const [now, setNow] = useState(() => Date.now())
-    const themePortraits = useThemePortraits(React)
-    const jokerAvatar = useJokerAvatar(React)
-    const themeArrow = useThemeImage(React, '--p5-mod-jump-latest-arrow')
-
-    const layoutRef = useRef(null)
     const textareaRef = useRef(null)
     const fileInputRef = useRef(null)
-    const modelToggleRef = useRef(null)
-    const modelPickerRef = useRef(null)
-    const modelReturnFocus = useRef(null)
 
-    const closeModelPicker = useCallback((restoreFocus = true) => {
-      setModelPicker(null)
-      if (restoreFocus) (modelReturnFocus.current ?? modelToggleRef.current)?.focus()
-      modelReturnFocus.current = null
-    }, [])
-
-    function openModelPicker(botId, trigger) {
-      modelReturnFocus.current = trigger
-      setModelPicker({ botId })
-    }
-
-    useEffect(() => {
-      closeModelPicker(false)
-      setLoadingMore(false)
-      setMobileTaskOpen(false)
-      setSelectedTask(null)
-      setFocusedApproval(null)
-      setExpandedWork(null)
-    }, [snapshot.chatOpenRevision])
-    useEffect(() => {
-      if (!modelPicker) return
-      const picker = modelPickerRef.current
-      const composer = picker?.parentElement
-      const stage = composer?.closest('.stage-col')
-      if (!picker || !composer || !stage) return
-      function fitPicker() {
-        const gap = parseFloat(window.getComputedStyle(picker).getPropertyValue('--sp-2'))
-        const room = composer.getBoundingClientRect().top - Math.max(0, stage.getBoundingClientRect().top)
-        picker.style.setProperty('--model-picker-room', Math.max(64, Math.floor(room - 2 * gap)) + 'px')
-      }
-      fitPicker()
-      const resize = new ResizeObserver(fitPicker)
-      resize.observe(stage)
-      resize.observe(composer)
-      const dock = composer.parentElement
-      if (dock) resize.observe(dock)
-      window.addEventListener('resize', fitPicker)
-      picker.focus({ preventScroll: true })
-      const dismiss = event => {
-        if (!picker.contains(event.target) && !modelToggleRef.current?.contains(event.target)
-            && !modelReturnFocus.current?.contains(event.target)) closeModelPicker(false)
-      }
-      document.addEventListener('pointerdown', dismiss)
-      return () => {
-        resize.disconnect()
-        window.removeEventListener('resize', fitPicker)
-        document.removeEventListener('pointerdown', dismiss)
-      }
-    }, [modelPicker, closeModelPicker])
-
-    const [memberColWidth, setMemberColWidth, resetMemberColWidth] = useResizableSize
-      ? useResizableSize({ storageKey: 'p5-bots.size.chat-member-col', defaultSize: 248, min: 180, max: 480 })
-      : [248, () => {}, () => {}]
-    const [taskColWidth, setTaskColWidth, resetTaskColWidth] = useResizableSize
-      ? useResizableSize({ storageKey: 'p5-bots.size.chat-task-col', defaultSize: window.innerWidth >= 1500 ? 400 : 360, min: 260, max: 480 })
-      : [360, () => {}, () => {}]
-    const [composerHeight, setComposerHeight, resetComposerHeight] = useResizableSize
-      ? useResizableSize({ storageKey: 'p5-bots.size.chat-composer-h', defaultSize: 96, min: 56, max: 520 })
-      : [96, () => {}, () => {}]
-
-    useEffect(() => store.retainStream(), [])
-
-    const chatState = snapshot.chatState
-    const active = chatState?.active
-    const group = active?.group
-    const groupId = group?.id
-    const chatKey = groupId && (!snapshot.activeTargetId || snapshot.activeTargetId === groupId)
-      ? groupId + ':' + snapshot.chatOpenRevision : null
-    const chatScroll = useChatScroll(chatKey)
-    const jumpRequest = useRef(0)
     const getComposer = useCallback(() => store.getComposer(groupId), [groupId])
     const { draft, attachments, sending, attachmentError } = useSyncExternalStore(
       store.subscribeComposers, getComposer, getComposer
     )
     const setDraft = useCallback(value => {
       store.updateComposer(groupId, prev => {
-        const draft = typeof value === 'function' ? value(prev.draft) : value
-        return { draft, skills: reconcilePickedSkills(draft, prev.skills) }
+        const nextDraft = typeof value === 'function' ? value(prev.draft) : value
+        return { draft: nextDraft, skills: reconcilePickedSkills(nextDraft, prev.skills) }
       })
     }, [groupId])
     const updateAttachments = useCallback(update => {
@@ -8804,64 +10341,6 @@ function createChatView(React, deps = {}) {
       store.updateComposer(groupId, () => ({ attachmentError: value }))
     }, [groupId])
     const unfinished = attachments.some(file => !file.id)
-    const bots = chatState?.bots ?? snapshot.rosterBots ?? []
-    const groups = chatState?.groups ?? []
-    const botLoad = chatState?.botLoad ?? {}
-    const [openLoadTip, setOpenLoadTip] = useState('')
-    const loadTipProps = (key) => ({
-      loadTipOpen: openLoadTip === key,
-      onLoadEnter: () => setOpenLoadTip(key),
-      onLoadLeave: () => setOpenLoadTip((cur) => (cur === key ? '' : cur))
-    })
-
-    const isDm = isDmGroup(group)
-    const dmBotId = isDm ? dmBotIdFromGroup(group) : ''
-
-    const hasRunning = Boolean(active?.turns?.some((t) => t.status === 'running'))
-    useEffect(() => {
-      const id = setInterval(() => setNow(Date.now()), hasRunning ? 1000 : 60_000)
-      return () => clearInterval(id)
-    }, [hasRunning])
-
-    const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
-    const portraitMap = useMemo(() => assignPortraitMap(bots), [bots])
-    const members = group?.members ?? []
-    const [sessionTarget, setSessionTarget] = useState(null)
-    useEffect(() => setSessionTarget(null), [groupId, snapshot.chatOpenRevision])
-    const sessionMember = sessionTarget?.groupId === groupId
-      ? members.find(member => member.id === sessionTarget?.botId) : null
-    function openSessionChange(botId) {
-      setSessionTarget({ groupId, botId })
-    }
-    async function changeSession(action, value) {
-      const { groupId: targetGroup, botId } = sessionTarget
-      const body = action === 'rotate' ? { mode: value } : { sessionId: value }
-      try {
-        await botsJsonFetch(BOTS_CHAT_API + '/' + action + '-session', { groupId: targetGroup, botId, ...body })
-      } finally {
-        if (store.getSnapshot().activeTargetId === targetGroup) void store.refreshChatState(targetGroup).catch(() => {})
-      }
-    }
-    const memberNames = useMemo(() => members.map((m) => m.name), [members])
-    const memberStates = useMemo(
-      () => deriveMemberStates(members, active?.turns, active?.approvals),
-      [members, active?.turns, active?.approvals]
-    )
-
-    const dmBot = dmBotId ? botsById.get(dmBotId) : null
-    const dmName = dmBot?.name ?? group?.name ?? members[0]?.name ?? '成员'
-    const dmStatus = dmBotId ? (memberStates.get(dmBotId) ?? (dmBot?.paused ? 'paused' : 'idle')) : 'idle'
-    const dmLoad = dmBotId ? deriveBotConcurrency(botLoad, dmBotId, group?.id) : null
-
-    const timeline = useMemo(
-      () => buildTimeline({
-        messages: active?.messages ?? [],
-        turns: active?.turns ?? [],
-        handoffs: active?.handoffs ?? [],
-        hasMore: active?.hasMore
-      }),
-      [active?.messages, active?.turns, active?.handoffs, active?.hasMore]
-    )
 
     const mentionTrigger = useMemo(
       () => (isDm || mentionDismissed ? null : detectMentionTrigger(draft, cursorPos)),
@@ -9016,7 +10495,7 @@ function createChatView(React, deps = {}) {
       })
     }, [draft, slashTrigger, groupId])
 
-    const handleQuickMention = useCallback((botName) => {
+    const quickMention = useCallback((botName) => {
       setDraft((prev) => {
         const prefix = `@${botName} `
         return prev.startsWith(prefix) ? prev : prefix + prev
@@ -9026,47 +10505,591 @@ function createChatView(React, deps = {}) {
     }, [setDraft])
 
     const handleSend = useCallback(async () => {
-      const { draft, attachments, sending, skills } = getComposer()
-      if (!groupId || (!draft.trim() && !attachments.length) || attachments.some(file => !file.id) || sending) return
+      const { draft: curDraft, attachments: curAttachments, sending: curSending, skills } = getComposer()
+      if (!groupId || (!curDraft.trim() && !curAttachments.length) || curAttachments.some(file => !file.id) || curSending) return
       const cli = resolveCliCommandSend({
-        draft,
+        draft: curDraft,
         command: selectedCliCommand,
         members,
-        attachmentCount: attachments.length,
+        attachmentCount: curAttachments.length,
         isDm,
         dmBotId,
         replyMode: group?.replyMode
       })
       if (cli.blocked) {
-        setErrorText(cli.blocked)
+        onError(cli.blocked)
         return
       }
       // A CLI command goes through its own channel, so it never carries skill bodies.
-      const picked = cli.cliCommand ? [] : reconcilePickedSkills(draft, skills).slice(-8).map(skill => ({
+      const picked = cli.cliCommand ? [] : reconcilePickedSkills(curDraft, skills).slice(-8).map(skill => ({
         name: skill.name, path: skill.path, token: skill.token, source: skill.scope
       }))
       store.updateComposer(groupId, () => ({ sending: true }))
-      setErrorText('')
+      onError('')
       try {
         await botsJsonFetch(BOTS_CHAT_API + '/send', {
           groupId,
-          text: draft.trim(),
-          attachmentIds: attachments.map((a) => a.id),
+          text: curDraft.trim(),
+          attachmentIds: curAttachments.map((a) => a.id),
           ...(picked.length ? { skills: picked } : {}),
           ...(cli.cliCommand ? { cliCommand: cli.cliCommand } : {})
         })
-        setDraft(prev => prev === draft ? '' : prev)
+        setDraft(prev => prev === curDraft ? '' : prev)
         setCursorPos(0)
         setSelectedCliCommand(null)
-        updateAttachments(prev => prev.filter(file => !attachments.some(sent => sent.id === file.id)))
+        updateAttachments(prev => prev.filter(file => !curAttachments.some(sent => sent.id === file.id)))
         setAttachmentError('')
         setMentionDismissed(false)
+        void store.refreshChatState?.(groupId)?.catch?.(() => {})
       } catch (err) {
-        setErrorText(err.message)
+        onError(err.message)
       } finally {
         store.updateComposer(groupId, () => ({ sending: false }))
       }
-    }, [groupId, getComposer, setDraft, updateAttachments, setAttachmentError, selectedCliCommand, members, isDm, dmBotId, group?.replyMode])
+    }, [groupId, getComposer, setDraft, updateAttachments, setAttachmentError, selectedCliCommand, members, isDm, dmBotId, group?.replyMode, onError])
+
+    const upload = useCallback(async ({ key, file, name }) => {
+      updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error: '' } : att))
+      try {
+        const dataBase64 = await readChatFileAsBase64(file)
+        const res = await botsJsonFetch(BOTS_CHAT_API + '/attachments', {
+          groupId, name, mime: file.type, dataBase64
+        })
+        if (!res.attachment?.id) throw new Error('上传未返回附件')
+        updateAttachments(prev => prev.map(att => att.key === key ? { ...res.attachment, key } : att))
+      } catch (err) {
+        const error = err.message
+        updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error } : att))
+        setAttachmentError(`${name}：${error}`)
+      }
+    }, [groupId, setAttachmentError, updateAttachments])
+
+    const handleFilesSelected = useCallback((fileList, pasted = false) => {
+      if (!groupId || !fileList?.length) return
+      const pending = []
+      const errors = []
+      const date = new Date()
+      for (const file of fileList) {
+        let name = file.name
+        if (pasted && file.type === 'image/png' && (!name || name === 'image.png')) {
+          const second = Math.floor(date.getTime() / 1000)
+          if (pastedImages.second !== second) pastedImages = { second, count: 0 }
+          const number = ++pastedImages.count
+          const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(value => String(value).padStart(2, '0')).join('')
+          name = `粘贴的图片-${time}${number > 1 ? `-${number}` : ''}.png`
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES || file.size === 0) {
+          errors.push(`${name}：${file.size ? '单个附件不能超过 20 MiB' : '文件为空'}`)
+          continue
+        }
+        pending.push({ key: ++nextFileKey, file, name, isImage: file.type.startsWith('image/') })
+      }
+      setAttachmentError(errors.join('；'))
+      updateAttachments(prev => [...prev, ...pending])
+      for (const entry of pending) void upload(entry)
+    }, [groupId, setAttachmentError, updateAttachments, upload])
+
+    if (apiRef) apiRef.current = { quickMention, handleFilesSelected }
+
+    const onPaste = event => {
+      const files = transferFiles(event.clipboardData)
+      if (!files.length) return
+      event.preventDefault()
+      handleFilesSelected(files, true)
+    }
+    const onDragOver = event => {
+      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
+    }
+    const onDrop = event => {
+      const files = transferFiles(event.dataTransfer)
+      if (!files.length) return
+      event.preventDefault()
+      handleFilesSelected(files)
+    }
+
+    const onTextareaKeyDown = (e) => {
+      if (!isDm && mentionTrigger && mentionCandidates.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault()
+          setMentionIndex((i) => (i + 1) % mentionCandidates.length)
+          return
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault()
+          setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length)
+          return
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault()
+          selectMention(mentionCandidates[mentionIndex])
+          return
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          setMentionDismissed(true)
+          return
+        }
+      }
+      if (slashTrigger && !mentionTrigger) {
+        if (menuEntries.length > 0) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, 1))
+            return
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, -1))
+            return
+          }
+          if (e.key === 'Enter' || e.key === 'Tab') {
+            e.preventDefault()
+            const entry = menuEntries[menuIndex]
+            if (entry?.kind === 'cli') selectCliCommand(entry.item)
+            else if (entry) selectSkill(entry.item)
+            return
+          }
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          setSkillDismissed(true)
+          return
+        }
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        void handleSend()
+      }
+    }
+
+    const replySelectValue = group.replyMode?.kind === 'bot' ? `bot:${group.replyMode.botId}` : (group.replyMode?.kind ?? 'mentions')
+    const replyBot = isDm ? dmBot : botsById.get(group.replyMode?.botId)
+    const editingBot = modelPicker && botsById.get(modelPicker.botId)
+    const editableMembers = members.map(({ id }) => botsById.get(id)).filter(bot => bot?.selection)
+
+    return h(React.Fragment, null,
+      !isDm && mentionTrigger && mentionCandidates.length > 0 && h('div', {
+        className: 'mention-popover',
+        role: 'listbox',
+        'aria-label': '@ 提及补全'
+      },
+      h('div', { className: 'mention-pop-head' },
+        h('span', null, '提及成员'),
+        h('span', null, '↑↓ 选择 · Enter 确认')
+      ),
+      h('div', { className: 'mention-list' },
+        ...mentionCandidates.map((cand, idx) => {
+          const candLoad = cand.isAll ? null : deriveBotConcurrency(botLoad, cand.id, group.id)
+          const candHint = cand.isAll
+            ? cand.hint
+            : (cand.status === 'queued' && candLoad?.waitingText ? `排队 · ${candLoad.waitingText}` : statusLabelOf(cand.status))
+          return h('button', {
+            key: cand.key,
+            type: 'button',
+            role: 'option',
+            'aria-selected': idx === mentionIndex,
+            className: `mention-option ${idx === mentionIndex ? 'is-active' : ''}`,
+            title: candLoad?.tooltip || undefined,
+            onMouseDown: (e) => { e.preventDefault(); selectMention(cand) }
+          },
+          h('span', { className: 'mention-opt-left' },
+            cand.isAll
+              ? h('span', { className: 'p5-section-tag' }, h('span', null, '全体'))
+              : renderMaskAvatar(h, {
+                avatar: botsById.get(cand.id)?.avatar, botId: cand.id, name: cand.name,
+                portraitIndex: portraitMap.get(cand.id), themePortraits, size: 'xs', selected: idx === mentionIndex,
+                loadText: candLoad?.badgeText, loadTitle: candLoad?.tooltip
+              }),
+            h('span', { className: 'mention-opt-name' }, cand.label),
+            !cand.isAll && h(ModelBadge, { bot: { runtimeKind: cand.runtimeKind, runtimeLabel: cand.runtimeLabel }, compact: true })
+          ),
+          h('span', { className: 'mention-opt-hint' }, candHint))
+        })
+      )),
+
+      slashTrigger && !mentionTrigger && h('div', {
+        className: 'mention-popover skill-popover',
+        role: 'listbox',
+        'aria-label': '命令与技能'
+      },
+      h('div', { className: 'mention-pop-head skill-pop-head' },
+        skillBot && renderMaskAvatar(h, {
+          avatar: skillBot.avatar, botId: skillBot.id, name: skillBot.name,
+          portraitIndex: portraitMap.get(skillBot.id), themePortraits, size: 'xs'
+        }),
+        h('span', null, skillBot
+          ? `${skillBot.name} · ${shownCatalog?.runtimeLabel || skillBot.runtimeLabel || '运行方式'}`
+          : '技能'),
+        skillBotId && h('button', {
+          type: 'button',
+          className: 'p5-btn p5-btn-sm p5-btn-ghost skill-refresh',
+          'aria-label': '刷新技能',
+          onMouseDown: (e) => e.preventDefault(),
+          onClick: refreshSkills
+        }, h('span', null, skillLoading ? '读取中' : '刷新'))
+      ),
+      (() => {
+        const skillsHidden = isCodexBot && slashTrigger.sigil === '/'
+        const note = !skillBot
+          ? menuTarget.hint
+          : !shownCatalog
+            ? '正在读取技能…'
+            : shownCatalog.supported === false
+              ? (shownCatalog.reason || '技能列表暂时读不了')
+              : menuEntries.length > 0
+                ? (shownCatalog.delivery === 'inject' && slashMenu.sections[1].items.length > 0
+                  ? '只聊：选中后把技能正文写进消息' : '')
+                : skillsHidden
+                  ? '没有匹配的 CLI 命令'
+                  : !(shownCatalog.skills ?? []).length
+                    ? (shownCatalog.reason || '这只成员还没有可用的技能')
+                    : '没有匹配的技能'
+        return note ? h('div', { className: 'skill-note' }, note) : null
+      })(),
+      ...slashMenu.sections.filter(section => section.visible && (section.items.length > 0 || section.note)).map(section => h(React.Fragment, { key: section.kind },
+        h('div', { className: 'skill-group-head' }, section.title),
+        section.note && h('div', { className: 'skill-note skill-group-note' }, section.note),
+        section.items.length > 0 && h('div', { className: 'mention-list' },
+          ...section.items.map((item, idx) => {
+            const index = section.kind === 'cli' ? idx : cliEntryCount + idx
+            const active = index === menuIndex
+            if (section.kind === 'cli') {
+              return h('button', {
+                key: item.token || item.name,
+                type: 'button',
+                role: 'option',
+                'aria-selected': active,
+                className: `mention-option skill-option cli-option ${active ? 'is-active' : ''}`,
+                onMouseDown: (e) => { e.preventDefault(); selectCliCommand(item) }
+              },
+              h('span', { className: 'skill-opt-main' },
+                h('span', { className: 'skill-opt-name' }, item.token),
+                h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述'),
+                item.inputHint && h('span', { className: 'skill-opt-hint' }, item.inputHint)
+              ),
+              h('span', { className: 'skill-opt-tag cli-opt-tag' }, 'CLI'))
+            }
+            return h('button', {
+              key: item.path || item.name,
+              type: 'button',
+              role: 'option',
+              'aria-selected': active,
+              className: `mention-option skill-option ${active ? 'is-active' : ''}`,
+              title: (item.places ?? []).join('、'),
+              onMouseDown: (e) => { e.preventDefault(); selectSkill(item) }
+            },
+            h('span', { className: 'skill-opt-main' },
+              h('span', { className: 'skill-opt-name' }, item.token || ((shownCatalog?.sigil || '/') + item.name)),
+              h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述')
+            ),
+            h('span', { className: 'skill-opt-tag' },
+              (item.scopeLabel || '个人') + (item.count > 1 ? ' ×' + item.count : '') + (shownCatalog?.delivery === 'inject' ? ' · 注入' : '')
+            ))
+          })
+        )
+      )),
+      slashMenu.hint && h('div', { className: 'skill-note skill-sigil-hint' }, slashMenu.hint)
+      ),
+
+      // 输入框
+      attachmentError && h('div', { className: 'chat-error-banner', role: 'alert' }, attachmentError),
+      cliSend.blocked && h('div', { className: 'chat-error-banner', role: 'alert' }, cliSend.blocked),
+      selectedCliCommand && cliSend.cliCommand && h('div', { className: 'cli-command-chip', role: 'status' },
+        h('span', { className: 'cli-command-chip-text' },
+          `将作为 ${skillBot?.name ?? '该成员'} 的 CLI 命令发送：${selectedCliCommand.token}`),
+        h('button', {
+          type: 'button',
+          className: 'p5-btn p5-btn-sm p5-btn-ghost',
+          'aria-label': '取消 CLI 命令',
+          onClick: () => setSelectedCliCommand(null)
+        }, h('span', null, '✕'))),
+      h('div', { className: 'composer-box', onDragOver, onDrop },
+        attachments.length > 0 && h('div', { className: 'msg-attachments', style: { marginTop: 0 } },
+          ...attachments.map((att) => h('span', { key: att.key, className: 'att-chip' },
+            att.isImage ? '🖼 ' : '📎 ',
+            att.name,
+            !att.id && !att.error && ' · 上传中',
+            att.error && h('span', { title: att.error }, ' · 上传失败'),
+            att.error && h('button', {
+              type: 'button', className: 'p5-btn p5-btn-sm p5-btn-ghost',
+              onClick: () => { setAttachmentError(''); void upload(att) }
+            }, '重试'),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm p5-btn-ghost',
+              style: { padding: '0 4px', border: 'none' },
+              'aria-label': '移除附件 ' + att.name,
+              disabled: Boolean(sending) || (!att.id && !att.error),
+              onClick: () => {
+                updateAttachments(prev => prev.filter(file => file.key !== att.key))
+                if (att.error) setAttachmentError('')
+              }
+            }, h('span', null, '✕'))
+          ))
+        ),
+        h('textarea', {
+          ref: textareaRef,
+          className: 'composer-textarea',
+          'aria-label': isDm ? `给 ${dmName} 发消息` : '群聊输入框',
+          placeholder: isDm
+            ? `输入 / 选命令或技能，或直接给 ${dmName} 发消息…（Enter 发送，Shift+Enter 换行）`
+            : '输入 / 选命令或技能，或 @ 提及成员…（Enter 发送，Shift+Enter 换行）',
+          value: draft,
+          readOnly: Boolean(sending),
+          onPaste,
+          style: { height: `${composerHeight}px` },
+          onChange: (e) => {
+            setDraft(e.target.value)
+            setCursorPos(e.target.selectionStart ?? e.target.value.length)
+            setMentionDismissed(false)
+            setSkillDismissed(false)
+          },
+          onSelect: (e) => setCursorPos(e.target.selectionStart ?? draft.length),
+          onKeyDown: onTextareaKeyDown
+        }),
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          multiple: true,
+          style: { display: 'none' },
+          onChange: (e) => { void handleFilesSelected(e.target.files); e.target.value = '' }
+        }),
+        h('div', { className: 'composer-bar' },
+          h('div', { className: 'composer-bar-left' },
+            !isDm && h('select', {
+              className: 'p5-select reply-mode-select',
+              'aria-label': '回复模式',
+              value: replySelectValue,
+              onChange: (e) => void onReplyModeChange(e.target.value)
+            },
+            h('option', { value: 'mentions' }, '回复：仅被 @ 的成员'),
+            h('option', { value: 'all' }, '回复：全体成员'),
+            ...members.map((m) => h('option', { key: m.id, value: `bot:${m.id}` }, `回复：${m.name}`))),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm p5-btn-ghost',
+              onClick: () => fileInputRef.current?.click()
+            }, h('span', null, '＋ 附件'))
+          ),
+          h('div', { className: 'composer-bar-right' },
+            editableMembers.length > 0 && (replyBot?.selection
+              ? h(ChatModelBadge, {
+                bot: replyBot, short: true, buttonRef: modelToggleRef,
+                effortOverride: effortOverrides?.[replyBot.id] ?? '',
+                'aria-label': '更改 ' + replyBot.name + ' 的型号与思考力度',
+                'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
+                onClick: event => modelPicker ? closeModelPicker() : openModelPicker(replyBot.id, event.currentTarget)
+              })
+              : h('button', {
+                type: 'button', ref: modelToggleRef, className: 'p5-model-tag composer-model-toggle',
+                'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
+                onClick: event => modelPicker ? closeModelPicker() : openModelPicker(null, event.currentTarget)
+              }, h('span', { className: 'rt-val' }, '成员型号'), h('span', { className: 'model-caret', 'aria-hidden': true }, '⌄'))),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm',
+              onClick: onStopAll
+            }, h('span', null, isDm ? '停止回复' : '停止全部')),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm p5-btn-primary',
+              disabled: Boolean(sending) || unfinished || (!draft.trim() && !attachments.length),
+              onClick: handleSend
+            }, h('span', null, '发送'))
+          )
+        ),
+        modelPicker && h('div', {
+          ref: modelPickerRef, tabIndex: -1, className: 'chat-model-picker',
+          role: 'dialog', 'aria-label': '成员型号与思考力度',
+          onKeyDown: event => {
+            if (event.key === 'Escape') {
+              event.stopPropagation()
+              closeModelPicker()
+            }
+          }
+        },
+        h('div', { className: 'chat-model-picker-head' },
+          h('strong', null, editingBot?.name ?? '选择成员'),
+          h('button', { type: 'button', className: 'p5-btn p5-btn-sm', 'aria-label': '关闭型号面板',
+            onClick: () => closeModelPicker() }, h('span', null, '✕'))),
+        editingBot?.selection
+          ? h(ChatModelSettings, {
+            key: editingBot.id, bot: editingBot, groupId: group?.id,
+            manualEffort: effortOverrides?.[editingBot.id] ?? '',
+            onManualEffort: () => { void store.refreshChatState?.(group?.id) }
+          })
+          : h('div', { className: 'chat-model-picker-list' }, ...editableMembers.map(bot =>
+            h(ChatModelBadge, { key: bot.id, bot, showName: true, onClick: () => setModelPicker({ botId: bot.id }) }))))
+      )
+    )
+  })
+
+  return function ChatView() {
+    const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+    const streamTexts = useSyncExternalStore(store.subscribeStreams, store.getStreamTexts, store.getStreamTexts)
+    const [errorText, setErrorText] = useState('')
+    const [loadingMore, setLoadingMore] = useState(false)
+    const [rightOpen, setRightOpen] = useState(true)
+    const [mobileTaskOpen, setMobileTaskOpen] = useState(false)
+    const [selectedTask, setSelectedTask] = useState(null)
+    const [focusedApproval, setFocusedApproval] = useState(null)
+    const [expandedWork, setExpandedWork] = useState(null)
+    const [modelPicker, setModelPicker] = useState(null)
+    const [now, setNow] = useState(() => Date.now())
+    const themePortraits = useThemePortraits(React)
+    const jokerAvatar = useJokerAvatar(React)
+    const themeArrow = useThemeImage(React, '--p5-mod-jump-latest-arrow')
+    // Installed P5 theme publishes its comic bubble as --p5-reference-bubble; without it keep the built-in box.
+    const themeBubble = useThemeImage(React, '--p5-reference-bubble')
+
+    const layoutRef = useRef(null)
+    const composerApiRef = useRef({ quickMention: null })
+    const modelToggleRef = useRef(null)
+    const modelPickerRef = useRef(null)
+    const modelReturnFocus = useRef(null)
+
+    const closeModelPicker = useCallback((restoreFocus = true) => {
+      setModelPicker(null)
+      if (restoreFocus) (modelReturnFocus.current ?? modelToggleRef.current)?.focus()
+      modelReturnFocus.current = null
+    }, [])
+
+    function openModelPicker(botId, trigger) {
+      modelReturnFocus.current = trigger
+      setModelPicker({ botId })
+    }
+
+    useEffect(() => {
+      closeModelPicker(false)
+      setLoadingMore(false)
+      setMobileTaskOpen(false)
+      setSelectedTask(null)
+      setFocusedApproval(null)
+      setExpandedWork(null)
+    }, [snapshot.chatOpenRevision])
+    useEffect(() => {
+      if (!modelPicker) return
+      const picker = modelPickerRef.current
+      const composer = picker?.parentElement
+      const stage = composer?.closest('.stage-col')
+      if (!picker || !composer || !stage) return
+      function fitPicker() {
+        const gap = parseFloat(window.getComputedStyle(picker).getPropertyValue('--sp-2'))
+        const room = composer.getBoundingClientRect().top - Math.max(0, stage.getBoundingClientRect().top)
+        picker.style.setProperty('--model-picker-room', Math.max(64, Math.floor(room - 2 * gap)) + 'px')
+      }
+      fitPicker()
+      const resize = new ResizeObserver(fitPicker)
+      resize.observe(stage)
+      resize.observe(composer)
+      const dock = composer.parentElement
+      if (dock) resize.observe(dock)
+      window.addEventListener('resize', fitPicker)
+      picker.focus({ preventScroll: true })
+      const dismiss = event => {
+        if (!picker.contains(event.target) && !modelToggleRef.current?.contains(event.target)
+            && !modelReturnFocus.current?.contains(event.target)) closeModelPicker(false)
+      }
+      document.addEventListener('pointerdown', dismiss)
+      return () => {
+        resize.disconnect()
+        window.removeEventListener('resize', fitPicker)
+        document.removeEventListener('pointerdown', dismiss)
+      }
+    }, [modelPicker, closeModelPicker])
+
+    const [memberColWidth, setMemberColWidth, resetMemberColWidth] = useResizableSize
+      ? useResizableSize({ storageKey: 'p5-bots.size.chat-member-col', defaultSize: 248, min: 180, max: 480 })
+      : [248, () => {}, () => {}]
+    const [taskColWidth, setTaskColWidth, resetTaskColWidth] = useResizableSize
+      ? useResizableSize({ storageKey: 'p5-bots.size.chat-task-col', defaultSize: window.innerWidth >= 1500 ? 400 : 360, min: 260, max: 480 })
+      : [360, () => {}, () => {}]
+    const [composerHeight, setComposerHeight, resetComposerHeight] = useResizableSize
+      ? useResizableSize({ storageKey: 'p5-bots.size.chat-composer-h', defaultSize: 96, min: 56, max: 520 })
+      : [96, () => {}, () => {}]
+
+    useEffect(() => store.retainStream(), [])
+
+    const chatState = snapshot.chatState
+    const active = chatState?.active
+    const group = active?.group
+    const groupId = group?.id
+    const chatKey = groupId && (!snapshot.activeTargetId || snapshot.activeTargetId === groupId)
+      ? groupId + ':' + snapshot.chatOpenRevision : null
+    const chatScroll = useChatScroll(chatKey)
+    const jumpRequest = useRef(0)
+    const bots = chatState?.bots ?? snapshot.rosterBots ?? []
+    const groups = chatState?.groups ?? []
+    const botLoad = chatState?.botLoad ?? {}
+    const [openLoadTip, setOpenLoadTip] = useState('')
+    const loadTipProps = (key) => ({
+      loadTipOpen: openLoadTip === key,
+      onLoadEnter: () => setOpenLoadTip(key),
+      onLoadLeave: () => setOpenLoadTip((cur) => (cur === key ? '' : cur))
+    })
+
+    const isDm = isDmGroup(group)
+    const dmBotId = isDm ? dmBotIdFromGroup(group) : ''
+
+    useEffect(() => {
+      const id = setInterval(() => setNow(Date.now()), 60_000)
+      return () => clearInterval(id)
+    }, [])
+
+    const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
+    const portraitMap = useMemo(() => assignPortraitMap(bots), [bots])
+    const members = group?.members ?? []
+    const [sessionTarget, setSessionTarget] = useState(null)
+    useEffect(() => setSessionTarget(null), [groupId, snapshot.chatOpenRevision])
+    const sessionMember = sessionTarget?.groupId === groupId
+      ? members.find(member => member.id === sessionTarget?.botId) : null
+    function openSessionChange(botId) {
+      setSessionTarget({ groupId, botId })
+    }
+    async function changeSession(action, value) {
+      const { groupId: targetGroup, botId } = sessionTarget
+      const body = action === 'rotate' ? { mode: value } : { sessionId: value }
+      try {
+        await botsJsonFetch(BOTS_CHAT_API + '/' + action + '-session', { groupId: targetGroup, botId, ...body })
+      } finally {
+        if (store.getSnapshot().activeTargetId === targetGroup) void store.refreshChatState(targetGroup).catch(() => {})
+      }
+    }
+    const memberNames = useMemo(() => members.map((m) => m.name), [members])
+    const memberStates = useMemo(
+      () => deriveMemberStates(members, active?.turns, active?.approvals),
+      [members, active?.turns, active?.approvals]
+    )
+
+    const dmBot = dmBotId ? botsById.get(dmBotId) : null
+    const dmName = dmBot?.name ?? group?.name ?? members[0]?.name ?? '成员'
+    const dmStatus = dmBotId ? (memberStates.get(dmBotId) ?? (dmBot?.paused ? 'paused' : 'idle')) : 'idle'
+    const dmLoad = dmBotId ? deriveBotConcurrency(botLoad, dmBotId, group?.id) : null
+
+    const timeline = useMemo(
+      () => buildTimeline({
+        messages: active?.messages ?? [],
+        turns: active?.turns ?? [],
+        handoffs: active?.handoffs ?? [],
+        hasMore: active?.hasMore
+      }),
+      [active?.messages, active?.turns, active?.handoffs, active?.hasMore]
+    )
+
+    const handleQuickMention = useCallback((botName) => {
+      composerApiRef.current?.quickMention?.(botName)
+    }, [])
+
+    const onDragOver = useCallback(event => {
+      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
+    }, [])
+
+    const onDrop = useCallback(event => {
+      const files = transferFiles(event.dataTransfer)
+      if (!files.length) return
+      event.preventDefault()
+      composerApiRef.current?.handleFilesSelected?.(files)
+    }, [])
 
     const handleStopAll = useCallback(async () => {
       if (!group) return
@@ -9176,10 +11199,12 @@ function createChatView(React, deps = {}) {
       const request = ++jumpRequest.current
       const operationId = event.actor.operationId
       const matchingTurn = operationId && active.turns.find(turn => turn.operationId === operationId)
-      const sequence = matchingTurn?.rootSequence ?? event.messageSequence
+      const sequence = event.rootSequence ?? matchingTurn?.rootSequence ?? event.messageSequence
       const marker = '[data-task-sequence="' + event.messageSequence + '"]'
       const turn = operationId && '[data-turn-op="' + CSS.escape(operationId) + '"]'
       const pages = []
+      const olderTurns = []
+      const olderHandoffs = []
       let before = active.messages[0]?.sequence
       let hasMore = active.hasMore
       const current = () => request === jumpRequest.current && stillInChat(controller)
@@ -9188,11 +11213,13 @@ function createChatView(React, deps = {}) {
           const older = await loadBefore(before)
           if (!older.messages?.length) break
           pages.unshift(older.messages)
+          if (older.turns?.length) olderTurns.unshift(...older.turns)
+          if (older.handoffs?.length) olderHandoffs.unshift(...older.handoffs)
           before = older.messages[0].sequence
           hasMore = older.hasMore
         }
         if (!current()) return
-        if (pages.length) store.mergeOlderMessages(groupId, pages.flat(), hasMore)
+        if (pages.length) store.mergeOlderMessages(groupId, pages.flat(), hasMore, olderTurns, olderHandoffs)
         chatScroll.setTarget({ controller, turn, marker })
       } catch (error) { if (current()) setErrorText(error.message) }
     }
@@ -9207,123 +11234,17 @@ function createChatView(React, deps = {}) {
         const older = await loadBefore(firstSeq)
         if (!stillInChat(controller)) return
         controller.beforePrepend()
-        store.mergeOlderMessages(groupId, older.messages ?? [], Boolean(older.hasMore))
+        store.mergeOlderMessages(
+          groupId,
+          older.messages ?? [],
+          Boolean(older.hasMore),
+          older.turns ?? [],
+          older.handoffs ?? []
+        )
       } catch (error) {
         if (stillInChat(controller)) setErrorText(error.message)
       } finally {
         if (stillInChat(controller)) setLoadingMore(false)
-      }
-    }
-
-    const upload = useCallback(async ({ key, file, name }) => {
-      updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error: '' } : att))
-      try {
-        const dataBase64 = await readChatFileAsBase64(file)
-        const res = await botsJsonFetch(BOTS_CHAT_API + '/attachments', {
-          groupId, name, mime: file.type, dataBase64
-        })
-        if (!res.attachment?.id) throw new Error('上传未返回附件')
-        updateAttachments(prev => prev.map(att => att.key === key ? { ...res.attachment, key } : att))
-      } catch (err) {
-        const error = err.message
-        updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error } : att))
-        setAttachmentError(`${name}：${error}`)
-      }
-    }, [groupId, setAttachmentError, updateAttachments])
-
-    const handleFilesSelected = useCallback((fileList, pasted = false) => {
-      if (!groupId || !fileList?.length) return
-      const pending = []
-      const errors = []
-      const date = new Date()
-      for (const file of fileList) {
-        let name = file.name
-        if (pasted && file.type === 'image/png' && (!name || name === 'image.png')) {
-          const second = Math.floor(date.getTime() / 1000)
-          if (pastedImages.second !== second) pastedImages = { second, count: 0 }
-          const number = ++pastedImages.count
-          const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(value => String(value).padStart(2, '0')).join('')
-          name = `粘贴的图片-${time}${number > 1 ? `-${number}` : ''}.png`
-        }
-        if (file.size > MAX_ATTACHMENT_BYTES || file.size === 0) {
-          errors.push(`${name}：${file.size ? '单个附件不能超过 20 MiB' : '文件为空'}`)
-          continue
-        }
-        pending.push({ key: ++nextFileKey, file, name, isImage: file.type.startsWith('image/') })
-      }
-      setAttachmentError(errors.join('；'))
-      updateAttachments(prev => [...prev, ...pending])
-      for (const entry of pending) void upload(entry)
-    }, [groupId, setAttachmentError, updateAttachments, upload])
-
-    const onPaste = event => {
-      const files = transferFiles(event.clipboardData)
-      if (!files.length) return
-      event.preventDefault()
-      handleFilesSelected(files, true)
-    }
-    const onDragOver = event => {
-      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
-    }
-    const onDrop = event => {
-      const files = transferFiles(event.dataTransfer)
-      if (!files.length) return
-      event.preventDefault()
-      handleFilesSelected(files)
-    }
-
-    const onTextareaKeyDown = (e) => {
-      if (!isDm && mentionTrigger && mentionCandidates.length > 0) {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault()
-          setMentionIndex((i) => (i + 1) % mentionCandidates.length)
-          return
-        }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault()
-          setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length)
-          return
-        }
-        if (e.key === 'Enter' || e.key === 'Tab') {
-          e.preventDefault()
-          selectMention(mentionCandidates[mentionIndex])
-          return
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          setMentionDismissed(true)
-          return
-        }
-      }
-      if (slashTrigger && !mentionTrigger) {
-        if (menuEntries.length > 0) {
-          if (e.key === 'ArrowDown') {
-            e.preventDefault()
-            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, 1))
-            return
-          }
-          if (e.key === 'ArrowUp') {
-            e.preventDefault()
-            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, -1))
-            return
-          }
-          if (e.key === 'Enter' || e.key === 'Tab') {
-            e.preventDefault()
-            const entry = menuEntries[menuIndex]
-            if (entry?.kind === 'cli') selectCliCommand(entry.item)
-            else if (entry) selectSkill(entry.item)
-            return
-          }
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          setSkillDismissed(true)
-          return
-        }
-      }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault()
-        void handleSend()
       }
     }
 
@@ -9353,10 +11274,6 @@ function createChatView(React, deps = {}) {
     const columnWidth = isDm ? memberColWidth : taskColWidth
     const minColumn = isDm ? 180 : 260
     const queuedCount = (active?.turns ?? []).filter((t) => t.status === 'queued').length
-    const replySelectValue = group.replyMode?.kind === 'bot' ? `bot:${group.replyMode.botId}` : (group.replyMode?.kind ?? 'mentions')
-    const replyBot = isDm ? dmBot : botsById.get(group.replyMode?.botId)
-    const editingBot = modelPicker && botsById.get(modelPicker.botId)
-    const editableMembers = members.map(({ id }) => botsById.get(id)).filter(bot => bot?.selection)
 
     return h('div', {
       ref: layoutRef,
@@ -9484,7 +11401,7 @@ function createChatView(React, deps = {}) {
 
         ...timeline.map((item) => {
           if (item.kind === 'owner-message') {
-            return h(OwnerBubble, { key: item.key, message: item.message, memberNames, jokerAvatar })
+            return h(OwnerBubble, { key: item.key, message: item.message, memberNames, jokerAvatar, themeBubble, now })
           }
           if (item.kind === 'task-event') {
             return renderTaskChatEvent(h, item, openTask)
@@ -9509,25 +11426,28 @@ function createChatView(React, deps = {}) {
           const name = bot?.name ?? turn?.botName
           const followUp = turn?.trigger || turn?.taskFollowUp
           const noPublicReply = turn?.noPublicReply === true
-          const worked = item.kind === 'quiet-turn' && !noPublicReply && (turn.tools?.length || taskActivityOps.has(turn.operationId))
+          const hasTurnTools = Boolean(turn?.tools?.length || (turn?.toolSummary?.count > 0))
+          const worked = item.kind === 'quiet-turn' && !noPublicReply && (hasTurnTools || taskActivityOps.has(turn.operationId))
           const expanded = expandedWork === turn?.operationId
+          const turnRound = turn && 'round' in turn ? turn.round : sessionRound(active?.turns ?? [], turn)
           const card = item.kind === 'quiet-turn' && !worked && !noPublicReply
             ? h('div', { className: 'status-quiet-row', 'data-quiet-bot': botId, 'data-turn-op': turn.operationId },
-                name + ' · 没什么要说的')
+                name + ' · 没什么要说的' + (turn?.endedAt ? ' · ' + formatTimeClock(turn.endedAt, now) : ''))
             : h(TurnCard, {
             turn,
             retrySource: item.retrySource,
             message: item.message,
-            streamText: turn ? streamTexts[turn.operationId] : '',
+            streamText: turn?.status === 'running' ? streamTexts[turn.operationId] : '',
             bot: botsById.get(botId),
             portraitIndex: portraitMap.get(botId),
             themePortraits,
+            themeBubble,
             memberNames,
             now,
             isDm,
             groupId: group.id,
             botLoad,
-            sessionTurns: active?.turns ?? [],
+            round: turnRound,
             globalDefault: chatState?.contextLimitDefault,
             onStopBot: handleStopBot,
             onRetry: handleRetry,
@@ -9596,259 +11516,32 @@ function createChatView(React, deps = {}) {
 
         errorText && h('div', { className: 'chat-error-banner', role: 'alert' }, errorText),
 
-        !isDm && mentionTrigger && mentionCandidates.length > 0 && h('div', {
-          className: 'mention-popover',
-          role: 'listbox',
-          'aria-label': '@ 提及补全'
-        },
-        h('div', { className: 'mention-pop-head' },
-          h('span', null, '提及成员'),
-          h('span', null, '↑↓ 选择 · Enter 确认')
-        ),
-        h('div', { className: 'mention-list' },
-          ...mentionCandidates.map((cand, idx) => {
-            const candLoad = cand.isAll ? null : deriveBotConcurrency(botLoad, cand.id, group.id)
-            const candHint = cand.isAll
-              ? cand.hint
-              : (cand.status === 'queued' && candLoad?.waitingText ? `排队 · ${candLoad.waitingText}` : statusLabelOf(cand.status))
-            return h('button', {
-              key: cand.key,
-              type: 'button',
-              role: 'option',
-              'aria-selected': idx === mentionIndex,
-              className: `mention-option ${idx === mentionIndex ? 'is-active' : ''}`,
-              title: candLoad?.tooltip || undefined,
-              onMouseDown: (e) => { e.preventDefault(); selectMention(cand) }
-            },
-            h('span', { className: 'mention-opt-left' },
-              cand.isAll
-                ? h('span', { className: 'p5-section-tag' }, h('span', null, '全体'))
-                : renderMaskAvatar(h, {
-                  avatar: botsById.get(cand.id)?.avatar, botId: cand.id, name: cand.name,
-                  portraitIndex: portraitMap.get(cand.id), themePortraits, size: 'xs', selected: idx === mentionIndex,
-                  loadText: candLoad?.badgeText, loadTitle: candLoad?.tooltip
-                }),
-              h('span', { className: 'mention-opt-name' }, cand.label),
-              !cand.isAll && h(ModelBadge, { bot: { runtimeKind: cand.runtimeKind, runtimeLabel: cand.runtimeLabel }, compact: true })
-            ),
-            h('span', { className: 'mention-opt-hint' }, candHint))
-          })
-        )),
-
-        slashTrigger && !mentionTrigger && h('div', {
-          className: 'mention-popover skill-popover',
-          role: 'listbox',
-          'aria-label': '命令与技能'
-        },
-        h('div', { className: 'mention-pop-head skill-pop-head' },
-          skillBot && renderMaskAvatar(h, {
-            avatar: skillBot.avatar, botId: skillBot.id, name: skillBot.name,
-            portraitIndex: portraitMap.get(skillBot.id), themePortraits, size: 'xs'
-          }),
-          h('span', null, skillBot
-            ? `${skillBot.name} · ${shownCatalog?.runtimeLabel || skillBot.runtimeLabel || '运行方式'}`
-            : '技能'),
-          skillBotId && h('button', {
-            type: 'button',
-            className: 'p5-btn p5-btn-sm p5-btn-ghost skill-refresh',
-            'aria-label': '刷新技能',
-            onMouseDown: (e) => e.preventDefault(),
-            onClick: refreshSkills
-          }, h('span', null, skillLoading ? '读取中' : '刷新'))
-        ),
-        (() => {
-          const skillsHidden = isCodexBot && slashTrigger.sigil === '/'
-          const note = !skillBot
-            ? menuTarget.hint
-            : !shownCatalog
-              ? '正在读取技能…'
-              : shownCatalog.supported === false
-                ? (shownCatalog.reason || '技能列表暂时读不了')
-                : menuEntries.length > 0
-                  ? (shownCatalog.delivery === 'inject' && slashMenu.sections[1].items.length > 0
-                    ? '只聊：选中后把技能正文写进消息' : '')
-                  : skillsHidden
-                    ? '没有匹配的 CLI 命令'
-                    : !(shownCatalog.skills ?? []).length
-                      ? (shownCatalog.reason || '这只成员还没有可用的技能')
-                      : '没有匹配的技能'
-          return note ? h('div', { className: 'skill-note' }, note) : null
-        })(),
-        ...slashMenu.sections.filter(section => section.visible && (section.items.length > 0 || section.note)).map(section => h(React.Fragment, { key: section.kind },
-          h('div', { className: 'skill-group-head' }, section.title),
-          section.note && h('div', { className: 'skill-note skill-group-note' }, section.note),
-          section.items.length > 0 && h('div', { className: 'mention-list' },
-            ...section.items.map((item, idx) => {
-              const index = section.kind === 'cli' ? idx : cliEntryCount + idx
-              const active = index === menuIndex
-              if (section.kind === 'cli') {
-                return h('button', {
-                  key: item.token || item.name,
-                  type: 'button',
-                  role: 'option',
-                  'aria-selected': active,
-                  className: `mention-option skill-option cli-option ${active ? 'is-active' : ''}`,
-                  onMouseDown: (e) => { e.preventDefault(); selectCliCommand(item) }
-                },
-                h('span', { className: 'skill-opt-main' },
-                  h('span', { className: 'skill-opt-name' }, item.token),
-                  h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述'),
-                  item.inputHint && h('span', { className: 'skill-opt-hint' }, item.inputHint)
-                ),
-                h('span', { className: 'skill-opt-tag cli-opt-tag' }, 'CLI'))
-              }
-              return h('button', {
-                key: item.path || item.name,
-                type: 'button',
-                role: 'option',
-                'aria-selected': active,
-                className: `mention-option skill-option ${active ? 'is-active' : ''}`,
-                title: (item.places ?? []).join('、'),
-                onMouseDown: (e) => { e.preventDefault(); selectSkill(item) }
-              },
-              h('span', { className: 'skill-opt-main' },
-                h('span', { className: 'skill-opt-name' }, item.token || ((shownCatalog?.sigil || '/') + item.name)),
-                h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述')
-              ),
-              h('span', { className: 'skill-opt-tag' },
-                (item.scopeLabel || '个人') + (item.count > 1 ? ' ×' + item.count : '') + (shownCatalog?.delivery === 'inject' ? ' · 注入' : '')
-              ))
-            })
-          )
-        )),
-        slashMenu.hint && h('div', { className: 'skill-note skill-sigil-hint' }, slashMenu.hint)
-        ),
-
-        // 输入框
-        attachmentError && h('div', { className: 'chat-error-banner', role: 'alert' }, attachmentError),
-        cliSend.blocked && h('div', { className: 'chat-error-banner', role: 'alert' }, cliSend.blocked),
-        selectedCliCommand && cliSend.cliCommand && h('div', { className: 'cli-command-chip', role: 'status' },
-          h('span', { className: 'cli-command-chip-text' },
-            `将作为 ${skillBot?.name ?? '该成员'} 的 CLI 命令发送：${selectedCliCommand.token}`),
-          h('button', {
-            type: 'button',
-            className: 'p5-btn p5-btn-sm p5-btn-ghost',
-            'aria-label': '取消 CLI 命令',
-            onClick: () => setSelectedCliCommand(null)
-          }, h('span', null, '✕'))),
-        h('div', { className: 'composer-box', onDragOver, onDrop },
-          attachments.length > 0 && h('div', { className: 'msg-attachments', style: { marginTop: 0 } },
-            ...attachments.map((att) => h('span', { key: att.key, className: 'att-chip' },
-              att.isImage ? '🖼 ' : '📎 ',
-              att.name,
-              !att.id && !att.error && ' · 上传中',
-              att.error && h('span', { title: att.error }, ' · 上传失败'),
-              att.error && h('button', {
-                type: 'button', className: 'p5-btn p5-btn-sm p5-btn-ghost',
-                onClick: () => { setAttachmentError(''); void upload(att) }
-              }, '重试'),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm p5-btn-ghost',
-                style: { padding: '0 4px', border: 'none' },
-                'aria-label': '移除附件 ' + att.name,
-                disabled: Boolean(sending) || (!att.id && !att.error),
-                onClick: () => {
-                  updateAttachments(prev => prev.filter(file => file.key !== att.key))
-                  if (att.error) setAttachmentError('')
-                }
-              }, h('span', null, '✕'))
-            ))
-          ),
-          h('textarea', {
-            ref: textareaRef,
-            className: 'composer-textarea',
-            'aria-label': isDm ? `给 ${dmName} 发消息` : '群聊输入框',
-            placeholder: isDm
-              ? `输入 / 选命令或技能，或直接给 ${dmName} 发消息…（Enter 发送，Shift+Enter 换行）`
-              : '输入 / 选命令或技能，或 @ 提及成员…（Enter 发送，Shift+Enter 换行）',
-            value: draft,
-            readOnly: Boolean(sending),
-            onPaste,
-            style: { height: `${composerHeight}px` },
-            onChange: (e) => {
-              setDraft(e.target.value)
-              setCursorPos(e.target.selectionStart ?? e.target.value.length)
-              setMentionDismissed(false)
-              setSkillDismissed(false)
-            },
-            onSelect: (e) => setCursorPos(e.target.selectionStart ?? draft.length),
-            onKeyDown: onTextareaKeyDown
-          }),
-          h('input', {
-            ref: fileInputRef,
-            type: 'file',
-            multiple: true,
-            style: { display: 'none' },
-            onChange: (e) => { void handleFilesSelected(e.target.files); e.target.value = '' }
-          }),
-          h('div', { className: 'composer-bar' },
-            h('div', { className: 'composer-bar-left' },
-              !isDm && h('select', {
-                className: 'p5-select reply-mode-select',
-                'aria-label': '回复模式',
-                value: replySelectValue,
-                onChange: (e) => void handleReplyModeChange(e.target.value)
-              },
-              h('option', { value: 'mentions' }, '回复：仅被 @ 的成员'),
-              h('option', { value: 'all' }, '回复：全体成员'),
-              ...members.map((m) => h('option', { key: m.id, value: `bot:${m.id}` }, `回复：${m.name}`))),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm p5-btn-ghost',
-                onClick: () => fileInputRef.current?.click()
-              }, h('span', null, '＋ 附件'))
-            ),
-            h('div', { className: 'composer-bar-right' },
-              editableMembers.length > 0 && (replyBot?.selection
-                ? h(ChatModelBadge, {
-                  bot: replyBot, short: true, buttonRef: modelToggleRef,
-                  effortOverride: active?.effortOverrides?.[replyBot.id] ?? '',
-                  'aria-label': '更改 ' + replyBot.name + ' 的型号与思考力度',
-                  'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
-                  onClick: event => modelPicker ? closeModelPicker() : openModelPicker(replyBot.id, event.currentTarget)
-                })
-                : h('button', {
-                  type: 'button', ref: modelToggleRef, className: 'p5-model-tag composer-model-toggle',
-                  'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
-                  onClick: event => modelPicker ? closeModelPicker() : openModelPicker(null, event.currentTarget)
-                }, h('span', { className: 'rt-val' }, '成员型号'), h('span', { className: 'model-caret', 'aria-hidden': true }, '⌄'))),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm',
-                onClick: handleStopAll
-              }, h('span', null, isDm ? '停止回复' : '停止全部')),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm p5-btn-primary',
-                disabled: Boolean(sending) || unfinished || (!draft.trim() && !attachments.length),
-                onClick: handleSend
-              }, h('span', null, '发送'))
-            )
-          ),
-          modelPicker && h('div', {
-            ref: modelPickerRef, tabIndex: -1, className: 'chat-model-picker',
-            role: 'dialog', 'aria-label': '成员型号与思考力度',
-            onKeyDown: event => {
-              if (event.key === 'Escape') {
-                event.stopPropagation()
-                closeModelPicker()
-              }
-            }
-          },
-          h('div', { className: 'chat-model-picker-head' },
-            h('strong', null, editingBot?.name ?? '选择成员'),
-            h('button', { type: 'button', className: 'p5-btn p5-btn-sm', 'aria-label': '关闭型号面板',
-              onClick: () => closeModelPicker() }, h('span', null, '✕'))),
-          editingBot?.selection
-            ? h(ChatModelSettings, {
-              key: editingBot.id, bot: editingBot, groupId: group?.id,
-              manualEffort: active?.effortOverrides?.[editingBot.id] ?? '',
-              onManualEffort: () => { void store.refreshChatState?.(group?.id) }
-            })
-            : h('div', { className: 'chat-model-picker-list' }, ...editableMembers.map(bot =>
-              h(ChatModelBadge, { key: bot.id, bot, showName: true, onClick: () => setModelPicker({ botId: bot.id }) }))))
-        )
+        h(ChatComposer, {
+          group,
+          groupId,
+          isDm,
+          dmBot,
+          dmBotId,
+          dmName,
+          members,
+          botsById,
+          portraitMap,
+          themePortraits,
+          memberStates,
+          botLoad,
+          composerHeight,
+          effortOverrides: active?.effortOverrides,
+          modelPicker,
+          modelToggleRef,
+          modelPickerRef,
+          openModelPicker,
+          closeModelPicker,
+          setModelPicker,
+          onReplyModeChange: handleReplyModeChange,
+          onStopAll: handleStopAll,
+          onError: setErrorText,
+          apiRef: composerApiRef
+        })
       )
     ),
 

@@ -27,6 +27,7 @@ import {
   detectMentionTrigger,
   detectSlashTrigger,
   formatElapsed,
+  bubbleClass,
   formatTimeClock,
   reconcilePickedSkills,
   resolveCliCommandSend,
@@ -59,7 +60,7 @@ function readChatFileAsBase64(file) {
 export function createTurnProcess(React, readProcess = (groupId, operationId) =>
   botsJsonFetch(`${BOTS_CHAT_API}/turn-process?${new URLSearchParams({ groupId, operationId })}`)) {
   const { createElement: h, useState, useEffect } = React
-  return function TurnProcess({ groupId, operationId, tools, running, settled }) {
+  return function TurnProcess({ groupId, operationId, tools = [], toolSummary = null, running, settled }) {
     const [open, setOpen] = useState(false)
     const [result, setResult] = useState(null)
     useEffect(() => {
@@ -67,17 +68,30 @@ export function createTurnProcess(React, readProcess = (groupId, operationId) =>
       let active = true
       setResult(null)
       readProcess(groupId, operationId).then(
-        data => { if (active) setResult({ entries: data.entries }) },
+        data => {
+          if (active) {
+            setResult({
+              entries: data.entries,
+              tools: Array.isArray(data.tools) ? data.tools : null
+            })
+          }
+        },
         () => { if (active) setResult({ failed: true }) }
       )
       return () => { active = false }
     }, [open, settled, groupId, operationId])
 
-    if (!settled && !tools.length) return null
-    const summary = summarizeTools(tools, running)
-    const heading = settled ? ['过程', tools.length ? summary.text : ''].filter(Boolean).join(' · ') : summary.text
+    const toolList = Array.isArray(tools) ? tools : []
+    const stepTools = settled && Array.isArray(result?.tools) ? result.tools : toolList
+    const hasSummary = settled && toolSummary && typeof toolSummary === 'object'
+    const summary = hasSummary
+      ? { text: toolSummary.count > 0 ? (toolSummary.text ?? '') : '', failed: Boolean(toolSummary.failed) }
+      : summarizeTools(toolList, running)
+    const hasAnyTools = hasSummary ? toolSummary.count > 0 : toolList.length > 0
+    if (!settled && !toolList.length) return null
+    const heading = settled ? ['过程', hasAnyTools ? summary.text : ''].filter(Boolean).join(' · ') : summary.text
     const entries = settled ? result?.entries : []
-    const byId = new Map(tools.map(step => [step.callId, step]))
+    const byId = new Map(stepTools.map(step => [step.callId, step]))
     function toolRow(step, key) {
       if (!step) return h('div', { key, className: 'tool-step', 'data-process-kind': 'tool' }, '工具调用')
       const autoAllowed = step.autoAllowed || step.status === 'auto-allowed'
@@ -109,7 +123,7 @@ export function createTurnProcess(React, readProcess = (groupId, operationId) =>
           const label = entry.kind === 'reasoning' ? (entry.form === 'summary' ? '摘要' : '原文') : '过程话'
           return h('div', { key: index, className: `turn-process-text is-${entry.kind}`, 'data-process-kind': entry.kind },
             h('strong', null, label), h('div', null, entry.text))
-        }) : tools.map(step => toolRow(step, step.callId)))
+        }) : stepTools.map(step => toolRow(step, step.callId)))
       ))
   }
 }
@@ -136,7 +150,7 @@ export function createChatView(React, deps = {}) {
   const {
     createElement: h, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
   } = React
-  const { store, layout, ResizeKit, ChatModelBadge, ChatModelSettings } = deps
+  const { store, layout, ResizeKit, ChatModelBadge, ChatModelSettings, onRender } = deps
   const RichText = createRichText(React)
   const HandoffFileLink = createFileLink(React)
   const SessionChangeDialog = createSessionChangeDialog(React)
@@ -349,9 +363,22 @@ export function createChatView(React, deps = {}) {
     )
   }
 
-  const OwnerBubble = memo(function OwnerBubble({ message, memberNames, jokerAvatar }) {
+  function RunningElapsed({ startedAt }) {
+    const [tickNow, setTickNow] = useState(() => Date.now())
+    useEffect(() => {
+      const id = setInterval(() => setTickNow(Date.now()), 1000)
+      return () => clearInterval(id)
+    }, [startedAt])
+    onRender?.('running-elapsed', startedAt)
+    const elapsed = formatElapsed(startedAt, null, tickNow)
+    return elapsed ? h('span', { className: 'turn-elapsed' }, `已工作 ${elapsed}`) : null
+  }
+
+  const OwnerBubble = memo(function OwnerBubble({ message, memberNames, jokerAvatar, themeBubble, now }) {
+    onRender?.('owner-bubble', message?.sequence)
+    const sentAt = formatTimeClock(message.createdAt, now)
     return h('div', { className: 'owner-row', 'data-msg-seq': message.sequence },
-      h('div', { className: 'comic-bubble comic-bubble-owner' },
+      h('div', { className: bubbleClass('comic-bubble comic-bubble-owner', themeBubble) },
         h('span', { className: 'comic-speaker-chip is-you' }, '团长 · ' + jokerName),
         h('svg', { className: 'comic-bubble-tail-right', viewBox: '0 0 14 18', 'aria-hidden': true },
           h('polygon', { points: '0,2 14,0 0,16', fill: '#f4efe2' }),
@@ -367,7 +394,7 @@ export function createChatView(React, deps = {}) {
             : h('a', { key: att.id, className: 'att-chip', href: att.url, download: att.name }, '📎 ', att.name)
           )
         ),
-        h('div', { className: 'msg-meta-time' }, formatTimeClock(message.createdAt))
+        sentAt && h('div', { className: 'msg-meta-time' }, sentAt)
       ),
       renderJokerAvatar(h, jokerAvatar)
     )
@@ -380,18 +407,20 @@ export function createChatView(React, deps = {}) {
     bot,
     portraitIndex,
     themePortraits,
+    themeBubble,
     memberNames,
     now,
     isDm,
     groupId,
     botLoad,
-    sessionTurns,
+    round,
     globalDefault,
     retrySource,
     onStopBot,
     onRetry,
     onQuickMention
   }) {
+    onRender?.('turn-card', turn?.operationId ?? message?.sequence, turn?.status ?? 'completed')
     const [retrying, setRetrying] = useState(false)
     const [loadTipOpen, setLoadTipOpen] = useState(false)
     const status = turn?.status ?? 'completed'
@@ -404,10 +433,13 @@ export function createChatView(React, deps = {}) {
     const bodyText = isRunning ? (streamText ?? turn?.streamText ?? '') : (message?.text ?? turn?.streamText ?? '')
     const tools = turn?.tools ?? []
     const settled = status === 'completed' || status === 'quiet' || status === 'error' || status === 'stopped'
-    const elapsed = formatElapsed(turn?.startedAt, isRunning ? null : turn?.endedAt, now)
+    const elapsed = isRunning ? '' : formatElapsed(turn?.startedAt, turn?.endedAt, now)
+    const hasBubble = Boolean(bodyText || isRunning)
+    // Finished time: the turn's endedAt, else this reply's createdAt; old rows have neither and stay blank.
+    const endedClock = isRunning || isQueued ? '' : formatTimeClock(turn?.endedAt ?? message?.createdAt, now)
     const contextView = contextOccupancy(turn?.usage, {
       runtime: turn?.model?.runtime ?? bot?.selection?.runtime,
-      round: sessionRound(sessionTurns, turn),
+      round,
       override: bot?.contextLimit,
       globalDefault
     })
@@ -437,10 +469,13 @@ export function createChatView(React, deps = {}) {
         bot?.permission === 'full-access' && h(FullAccessBadge),
         h(ModelBadge, { bot, model: turn?.model }),
         h(StatusBadge, { status, label: status === 'completed' ? '已完成' : undefined }),
+        !hasBubble && endedClock && h('span', { className: 'turn-ended-time', title: '结束时间' }, endedClock),
         isQueued && load.waitingText && h('span', {
           className: 'turn-elapsed', 'data-turn-waiting': botId ?? '', title: load.tooltip
         }, load.waitingText),
-        elapsed && h('span', { className: 'turn-elapsed' }, isRunning ? `已工作 ${elapsed}` : `用时 ${elapsed}`),
+        isRunning
+          ? (turn?.startedAt != null && h(RunningElapsed, { startedAt: turn.startedAt }))
+          : (elapsed && h('span', { className: 'turn-elapsed' }, `用时 ${elapsed}`)),
         h(TurnUsageBadge, { usage: turn?.usage, runtime: turn?.model?.runtime ?? bot?.selection?.runtime }),
         h(ContextUsage, { view: contextView })
       ),
@@ -470,7 +505,8 @@ export function createChatView(React, deps = {}) {
       turn.retriedBy && h('span', null, '已重试')),
     turn?.noPublicReply === true && h('div', { className: 'turn-process-note' }, '无公开回复'),
     turn?.operationId && h(TurnProcess, {
-      key: `${groupId}:${turn.operationId}`, groupId, operationId: turn.operationId, tools, running: isRunning, settled
+      key: `${groupId}:${turn.operationId}`, groupId, operationId: turn.operationId,
+      tools, toolSummary: turn?.toolSummary ?? null, running: isRunning, settled
     }),
     isQueued && h('div', { style: { fontSize: '13px', color: 'var(--text-secondary)' } },
       '排队等待上一回合完成后自动开始…'
@@ -482,13 +518,14 @@ export function createChatView(React, deps = {}) {
       '本回合已由 Joker 停止。'
     ),
     (bodyText || isRunning) && h('div', { className: 'turn-bubble-wrap' },
-      h('div', { className: 'comic-bubble' },
+      h('div', { className: bubbleClass('comic-bubble', themeBubble) },
         h('span', { className: 'comic-speaker-chip is-bot' }, isRunning ? `${name} · 流式输出` : name),
         h('svg', { className: 'comic-bubble-tail-left', viewBox: '0 0 14 18', 'aria-hidden': true },
           h('polygon', { points: '14,2 0,0 14,16', fill: '#f4efe2' }),
           h('polygon', { points: '14,4 4,3 14,13', fill: '#110e15' })
         ),
-        h(BoundRichText, { text: bodyText, memberNames, streaming: isRunning })
+        h(BoundRichText, { text: bodyText, memberNames, streaming: isRunning }),
+        endedClock && h('div', { className: 'msg-meta-time' }, endedClock)
       )
     ),
     contextView.known && h('span', {
@@ -576,9 +613,32 @@ export function createChatView(React, deps = {}) {
     )
   }
 
-  return function ChatView() {
-    const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
-    const streamTexts = useSyncExternalStore(store.subscribeStreams, store.getStreamTexts, store.getStreamTexts)
+  const ChatComposer = memo(function ChatComposer({
+    group,
+    groupId,
+    isDm,
+    dmBot,
+    dmBotId,
+    dmName,
+    members,
+    botsById,
+    portraitMap,
+    themePortraits,
+    memberStates,
+    botLoad,
+    composerHeight,
+    effortOverrides,
+    modelPicker,
+    modelToggleRef,
+    modelPickerRef,
+    openModelPicker,
+    closeModelPicker,
+    setModelPicker,
+    onReplyModeChange,
+    onStopAll,
+    onError,
+    apiRef
+  }) {
     const [cursorPos, setCursorPos] = useState(0)
     const [mentionIndex, setMentionIndex] = useState(0)
     const [mentionDismissed, setMentionDismissed] = useState(false)
@@ -587,104 +647,17 @@ export function createChatView(React, deps = {}) {
     const [skillCatalog, setSkillCatalog] = useState(null)
     const [skillLoading, setSkillLoading] = useState(false)
     const [selectedCliCommand, setSelectedCliCommand] = useState(null)
-    const [errorText, setErrorText] = useState('')
-    const [loadingMore, setLoadingMore] = useState(false)
-    const [rightOpen, setRightOpen] = useState(true)
-    const [mobileTaskOpen, setMobileTaskOpen] = useState(false)
-    const [selectedTask, setSelectedTask] = useState(null)
-    const [focusedApproval, setFocusedApproval] = useState(null)
-    const [expandedWork, setExpandedWork] = useState(null)
-    const [modelPicker, setModelPicker] = useState(null)
-    const [now, setNow] = useState(() => Date.now())
-    const themePortraits = useThemePortraits(React)
-    const jokerAvatar = useJokerAvatar(React)
-    const themeArrow = useThemeImage(React, '--p5-mod-jump-latest-arrow')
-
-    const layoutRef = useRef(null)
     const textareaRef = useRef(null)
     const fileInputRef = useRef(null)
-    const modelToggleRef = useRef(null)
-    const modelPickerRef = useRef(null)
-    const modelReturnFocus = useRef(null)
 
-    const closeModelPicker = useCallback((restoreFocus = true) => {
-      setModelPicker(null)
-      if (restoreFocus) (modelReturnFocus.current ?? modelToggleRef.current)?.focus()
-      modelReturnFocus.current = null
-    }, [])
-
-    function openModelPicker(botId, trigger) {
-      modelReturnFocus.current = trigger
-      setModelPicker({ botId })
-    }
-
-    useEffect(() => {
-      closeModelPicker(false)
-      setLoadingMore(false)
-      setMobileTaskOpen(false)
-      setSelectedTask(null)
-      setFocusedApproval(null)
-      setExpandedWork(null)
-    }, [snapshot.chatOpenRevision])
-    useEffect(() => {
-      if (!modelPicker) return
-      const picker = modelPickerRef.current
-      const composer = picker?.parentElement
-      const stage = composer?.closest('.stage-col')
-      if (!picker || !composer || !stage) return
-      function fitPicker() {
-        const gap = parseFloat(window.getComputedStyle(picker).getPropertyValue('--sp-2'))
-        const room = composer.getBoundingClientRect().top - Math.max(0, stage.getBoundingClientRect().top)
-        picker.style.setProperty('--model-picker-room', Math.max(64, Math.floor(room - 2 * gap)) + 'px')
-      }
-      fitPicker()
-      const resize = new ResizeObserver(fitPicker)
-      resize.observe(stage)
-      resize.observe(composer)
-      const dock = composer.parentElement
-      if (dock) resize.observe(dock)
-      window.addEventListener('resize', fitPicker)
-      picker.focus({ preventScroll: true })
-      const dismiss = event => {
-        if (!picker.contains(event.target) && !modelToggleRef.current?.contains(event.target)
-            && !modelReturnFocus.current?.contains(event.target)) closeModelPicker(false)
-      }
-      document.addEventListener('pointerdown', dismiss)
-      return () => {
-        resize.disconnect()
-        window.removeEventListener('resize', fitPicker)
-        document.removeEventListener('pointerdown', dismiss)
-      }
-    }, [modelPicker, closeModelPicker])
-
-    const [memberColWidth, setMemberColWidth, resetMemberColWidth] = useResizableSize
-      ? useResizableSize({ storageKey: 'p5-bots.size.chat-member-col', defaultSize: 248, min: 180, max: 480 })
-      : [248, () => {}, () => {}]
-    const [taskColWidth, setTaskColWidth, resetTaskColWidth] = useResizableSize
-      ? useResizableSize({ storageKey: 'p5-bots.size.chat-task-col', defaultSize: window.innerWidth >= 1500 ? 400 : 360, min: 260, max: 480 })
-      : [360, () => {}, () => {}]
-    const [composerHeight, setComposerHeight, resetComposerHeight] = useResizableSize
-      ? useResizableSize({ storageKey: 'p5-bots.size.chat-composer-h', defaultSize: 96, min: 56, max: 520 })
-      : [96, () => {}, () => {}]
-
-    useEffect(() => store.retainStream(), [])
-
-    const chatState = snapshot.chatState
-    const active = chatState?.active
-    const group = active?.group
-    const groupId = group?.id
-    const chatKey = groupId && (!snapshot.activeTargetId || snapshot.activeTargetId === groupId)
-      ? groupId + ':' + snapshot.chatOpenRevision : null
-    const chatScroll = useChatScroll(chatKey)
-    const jumpRequest = useRef(0)
     const getComposer = useCallback(() => store.getComposer(groupId), [groupId])
     const { draft, attachments, sending, attachmentError } = useSyncExternalStore(
       store.subscribeComposers, getComposer, getComposer
     )
     const setDraft = useCallback(value => {
       store.updateComposer(groupId, prev => {
-        const draft = typeof value === 'function' ? value(prev.draft) : value
-        return { draft, skills: reconcilePickedSkills(draft, prev.skills) }
+        const nextDraft = typeof value === 'function' ? value(prev.draft) : value
+        return { draft: nextDraft, skills: reconcilePickedSkills(nextDraft, prev.skills) }
       })
     }, [groupId])
     const updateAttachments = useCallback(update => {
@@ -694,64 +667,6 @@ export function createChatView(React, deps = {}) {
       store.updateComposer(groupId, () => ({ attachmentError: value }))
     }, [groupId])
     const unfinished = attachments.some(file => !file.id)
-    const bots = chatState?.bots ?? snapshot.rosterBots ?? []
-    const groups = chatState?.groups ?? []
-    const botLoad = chatState?.botLoad ?? {}
-    const [openLoadTip, setOpenLoadTip] = useState('')
-    const loadTipProps = (key) => ({
-      loadTipOpen: openLoadTip === key,
-      onLoadEnter: () => setOpenLoadTip(key),
-      onLoadLeave: () => setOpenLoadTip((cur) => (cur === key ? '' : cur))
-    })
-
-    const isDm = isDmGroup(group)
-    const dmBotId = isDm ? dmBotIdFromGroup(group) : ''
-
-    const hasRunning = Boolean(active?.turns?.some((t) => t.status === 'running'))
-    useEffect(() => {
-      const id = setInterval(() => setNow(Date.now()), hasRunning ? 1000 : 60_000)
-      return () => clearInterval(id)
-    }, [hasRunning])
-
-    const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
-    const portraitMap = useMemo(() => assignPortraitMap(bots), [bots])
-    const members = group?.members ?? []
-    const [sessionTarget, setSessionTarget] = useState(null)
-    useEffect(() => setSessionTarget(null), [groupId, snapshot.chatOpenRevision])
-    const sessionMember = sessionTarget?.groupId === groupId
-      ? members.find(member => member.id === sessionTarget?.botId) : null
-    function openSessionChange(botId) {
-      setSessionTarget({ groupId, botId })
-    }
-    async function changeSession(action, value) {
-      const { groupId: targetGroup, botId } = sessionTarget
-      const body = action === 'rotate' ? { mode: value } : { sessionId: value }
-      try {
-        await botsJsonFetch(BOTS_CHAT_API + '/' + action + '-session', { groupId: targetGroup, botId, ...body })
-      } finally {
-        if (store.getSnapshot().activeTargetId === targetGroup) void store.refreshChatState(targetGroup).catch(() => {})
-      }
-    }
-    const memberNames = useMemo(() => members.map((m) => m.name), [members])
-    const memberStates = useMemo(
-      () => deriveMemberStates(members, active?.turns, active?.approvals),
-      [members, active?.turns, active?.approvals]
-    )
-
-    const dmBot = dmBotId ? botsById.get(dmBotId) : null
-    const dmName = dmBot?.name ?? group?.name ?? members[0]?.name ?? '成员'
-    const dmStatus = dmBotId ? (memberStates.get(dmBotId) ?? (dmBot?.paused ? 'paused' : 'idle')) : 'idle'
-    const dmLoad = dmBotId ? deriveBotConcurrency(botLoad, dmBotId, group?.id) : null
-
-    const timeline = useMemo(
-      () => buildTimeline({
-        messages: active?.messages ?? [],
-        turns: active?.turns ?? [],
-        handoffs: active?.handoffs ?? [],
-        hasMore: active?.hasMore
-      }),
-      [active?.messages, active?.turns, active?.handoffs, active?.hasMore]
-    )
 
     const mentionTrigger = useMemo(
       () => (isDm || mentionDismissed ? null : detectMentionTrigger(draft, cursorPos)),
@@ -906,7 +821,7 @@ export function createChatView(React, deps = {}) {
       })
     }, [draft, slashTrigger, groupId])
 
-    const handleQuickMention = useCallback((botName) => {
+    const quickMention = useCallback((botName) => {
       setDraft((prev) => {
         const prefix = `@${botName} `
         return prev.startsWith(prefix) ? prev : prefix + prev
@@ -916,47 +831,591 @@ export function createChatView(React, deps = {}) {
     }, [setDraft])
 
     const handleSend = useCallback(async () => {
-      const { draft, attachments, sending, skills } = getComposer()
-      if (!groupId || (!draft.trim() && !attachments.length) || attachments.some(file => !file.id) || sending) return
+      const { draft: curDraft, attachments: curAttachments, sending: curSending, skills } = getComposer()
+      if (!groupId || (!curDraft.trim() && !curAttachments.length) || curAttachments.some(file => !file.id) || curSending) return
       const cli = resolveCliCommandSend({
-        draft,
+        draft: curDraft,
         command: selectedCliCommand,
         members,
-        attachmentCount: attachments.length,
+        attachmentCount: curAttachments.length,
         isDm,
         dmBotId,
         replyMode: group?.replyMode
       })
       if (cli.blocked) {
-        setErrorText(cli.blocked)
+        onError(cli.blocked)
         return
       }
       // A CLI command goes through its own channel, so it never carries skill bodies.
-      const picked = cli.cliCommand ? [] : reconcilePickedSkills(draft, skills).slice(-8).map(skill => ({
+      const picked = cli.cliCommand ? [] : reconcilePickedSkills(curDraft, skills).slice(-8).map(skill => ({
         name: skill.name, path: skill.path, token: skill.token, source: skill.scope
       }))
       store.updateComposer(groupId, () => ({ sending: true }))
-      setErrorText('')
+      onError('')
       try {
         await botsJsonFetch(BOTS_CHAT_API + '/send', {
           groupId,
-          text: draft.trim(),
-          attachmentIds: attachments.map((a) => a.id),
+          text: curDraft.trim(),
+          attachmentIds: curAttachments.map((a) => a.id),
           ...(picked.length ? { skills: picked } : {}),
           ...(cli.cliCommand ? { cliCommand: cli.cliCommand } : {})
         })
-        setDraft(prev => prev === draft ? '' : prev)
+        setDraft(prev => prev === curDraft ? '' : prev)
         setCursorPos(0)
         setSelectedCliCommand(null)
-        updateAttachments(prev => prev.filter(file => !attachments.some(sent => sent.id === file.id)))
+        updateAttachments(prev => prev.filter(file => !curAttachments.some(sent => sent.id === file.id)))
         setAttachmentError('')
         setMentionDismissed(false)
+        void store.refreshChatState?.(groupId)?.catch?.(() => {})
       } catch (err) {
-        setErrorText(err.message)
+        onError(err.message)
       } finally {
         store.updateComposer(groupId, () => ({ sending: false }))
       }
-    }, [groupId, getComposer, setDraft, updateAttachments, setAttachmentError, selectedCliCommand, members, isDm, dmBotId, group?.replyMode])
+    }, [groupId, getComposer, setDraft, updateAttachments, setAttachmentError, selectedCliCommand, members, isDm, dmBotId, group?.replyMode, onError])
+
+    const upload = useCallback(async ({ key, file, name }) => {
+      updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error: '' } : att))
+      try {
+        const dataBase64 = await readChatFileAsBase64(file)
+        const res = await botsJsonFetch(BOTS_CHAT_API + '/attachments', {
+          groupId, name, mime: file.type, dataBase64
+        })
+        if (!res.attachment?.id) throw new Error('上传未返回附件')
+        updateAttachments(prev => prev.map(att => att.key === key ? { ...res.attachment, key } : att))
+      } catch (err) {
+        const error = err.message
+        updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error } : att))
+        setAttachmentError(`${name}：${error}`)
+      }
+    }, [groupId, setAttachmentError, updateAttachments])
+
+    const handleFilesSelected = useCallback((fileList, pasted = false) => {
+      if (!groupId || !fileList?.length) return
+      const pending = []
+      const errors = []
+      const date = new Date()
+      for (const file of fileList) {
+        let name = file.name
+        if (pasted && file.type === 'image/png' && (!name || name === 'image.png')) {
+          const second = Math.floor(date.getTime() / 1000)
+          if (pastedImages.second !== second) pastedImages = { second, count: 0 }
+          const number = ++pastedImages.count
+          const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(value => String(value).padStart(2, '0')).join('')
+          name = `粘贴的图片-${time}${number > 1 ? `-${number}` : ''}.png`
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES || file.size === 0) {
+          errors.push(`${name}：${file.size ? '单个附件不能超过 20 MiB' : '文件为空'}`)
+          continue
+        }
+        pending.push({ key: ++nextFileKey, file, name, isImage: file.type.startsWith('image/') })
+      }
+      setAttachmentError(errors.join('；'))
+      updateAttachments(prev => [...prev, ...pending])
+      for (const entry of pending) void upload(entry)
+    }, [groupId, setAttachmentError, updateAttachments, upload])
+
+    if (apiRef) apiRef.current = { quickMention, handleFilesSelected }
+
+    const onPaste = event => {
+      const files = transferFiles(event.clipboardData)
+      if (!files.length) return
+      event.preventDefault()
+      handleFilesSelected(files, true)
+    }
+    const onDragOver = event => {
+      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
+    }
+    const onDrop = event => {
+      const files = transferFiles(event.dataTransfer)
+      if (!files.length) return
+      event.preventDefault()
+      handleFilesSelected(files)
+    }
+
+    const onTextareaKeyDown = (e) => {
+      if (!isDm && mentionTrigger && mentionCandidates.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault()
+          setMentionIndex((i) => (i + 1) % mentionCandidates.length)
+          return
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault()
+          setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length)
+          return
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault()
+          selectMention(mentionCandidates[mentionIndex])
+          return
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          setMentionDismissed(true)
+          return
+        }
+      }
+      if (slashTrigger && !mentionTrigger) {
+        if (menuEntries.length > 0) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, 1))
+            return
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, -1))
+            return
+          }
+          if (e.key === 'Enter' || e.key === 'Tab') {
+            e.preventDefault()
+            const entry = menuEntries[menuIndex]
+            if (entry?.kind === 'cli') selectCliCommand(entry.item)
+            else if (entry) selectSkill(entry.item)
+            return
+          }
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          setSkillDismissed(true)
+          return
+        }
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        void handleSend()
+      }
+    }
+
+    const replySelectValue = group.replyMode?.kind === 'bot' ? `bot:${group.replyMode.botId}` : (group.replyMode?.kind ?? 'mentions')
+    const replyBot = isDm ? dmBot : botsById.get(group.replyMode?.botId)
+    const editingBot = modelPicker && botsById.get(modelPicker.botId)
+    const editableMembers = members.map(({ id }) => botsById.get(id)).filter(bot => bot?.selection)
+
+    return h(React.Fragment, null,
+      !isDm && mentionTrigger && mentionCandidates.length > 0 && h('div', {
+        className: 'mention-popover',
+        role: 'listbox',
+        'aria-label': '@ 提及补全'
+      },
+      h('div', { className: 'mention-pop-head' },
+        h('span', null, '提及成员'),
+        h('span', null, '↑↓ 选择 · Enter 确认')
+      ),
+      h('div', { className: 'mention-list' },
+        ...mentionCandidates.map((cand, idx) => {
+          const candLoad = cand.isAll ? null : deriveBotConcurrency(botLoad, cand.id, group.id)
+          const candHint = cand.isAll
+            ? cand.hint
+            : (cand.status === 'queued' && candLoad?.waitingText ? `排队 · ${candLoad.waitingText}` : statusLabelOf(cand.status))
+          return h('button', {
+            key: cand.key,
+            type: 'button',
+            role: 'option',
+            'aria-selected': idx === mentionIndex,
+            className: `mention-option ${idx === mentionIndex ? 'is-active' : ''}`,
+            title: candLoad?.tooltip || undefined,
+            onMouseDown: (e) => { e.preventDefault(); selectMention(cand) }
+          },
+          h('span', { className: 'mention-opt-left' },
+            cand.isAll
+              ? h('span', { className: 'p5-section-tag' }, h('span', null, '全体'))
+              : renderMaskAvatar(h, {
+                avatar: botsById.get(cand.id)?.avatar, botId: cand.id, name: cand.name,
+                portraitIndex: portraitMap.get(cand.id), themePortraits, size: 'xs', selected: idx === mentionIndex,
+                loadText: candLoad?.badgeText, loadTitle: candLoad?.tooltip
+              }),
+            h('span', { className: 'mention-opt-name' }, cand.label),
+            !cand.isAll && h(ModelBadge, { bot: { runtimeKind: cand.runtimeKind, runtimeLabel: cand.runtimeLabel }, compact: true })
+          ),
+          h('span', { className: 'mention-opt-hint' }, candHint))
+        })
+      )),
+
+      slashTrigger && !mentionTrigger && h('div', {
+        className: 'mention-popover skill-popover',
+        role: 'listbox',
+        'aria-label': '命令与技能'
+      },
+      h('div', { className: 'mention-pop-head skill-pop-head' },
+        skillBot && renderMaskAvatar(h, {
+          avatar: skillBot.avatar, botId: skillBot.id, name: skillBot.name,
+          portraitIndex: portraitMap.get(skillBot.id), themePortraits, size: 'xs'
+        }),
+        h('span', null, skillBot
+          ? `${skillBot.name} · ${shownCatalog?.runtimeLabel || skillBot.runtimeLabel || '运行方式'}`
+          : '技能'),
+        skillBotId && h('button', {
+          type: 'button',
+          className: 'p5-btn p5-btn-sm p5-btn-ghost skill-refresh',
+          'aria-label': '刷新技能',
+          onMouseDown: (e) => e.preventDefault(),
+          onClick: refreshSkills
+        }, h('span', null, skillLoading ? '读取中' : '刷新'))
+      ),
+      (() => {
+        const skillsHidden = isCodexBot && slashTrigger.sigil === '/'
+        const note = !skillBot
+          ? menuTarget.hint
+          : !shownCatalog
+            ? '正在读取技能…'
+            : shownCatalog.supported === false
+              ? (shownCatalog.reason || '技能列表暂时读不了')
+              : menuEntries.length > 0
+                ? (shownCatalog.delivery === 'inject' && slashMenu.sections[1].items.length > 0
+                  ? '只聊：选中后把技能正文写进消息' : '')
+                : skillsHidden
+                  ? '没有匹配的 CLI 命令'
+                  : !(shownCatalog.skills ?? []).length
+                    ? (shownCatalog.reason || '这只成员还没有可用的技能')
+                    : '没有匹配的技能'
+        return note ? h('div', { className: 'skill-note' }, note) : null
+      })(),
+      ...slashMenu.sections.filter(section => section.visible && (section.items.length > 0 || section.note)).map(section => h(React.Fragment, { key: section.kind },
+        h('div', { className: 'skill-group-head' }, section.title),
+        section.note && h('div', { className: 'skill-note skill-group-note' }, section.note),
+        section.items.length > 0 && h('div', { className: 'mention-list' },
+          ...section.items.map((item, idx) => {
+            const index = section.kind === 'cli' ? idx : cliEntryCount + idx
+            const active = index === menuIndex
+            if (section.kind === 'cli') {
+              return h('button', {
+                key: item.token || item.name,
+                type: 'button',
+                role: 'option',
+                'aria-selected': active,
+                className: `mention-option skill-option cli-option ${active ? 'is-active' : ''}`,
+                onMouseDown: (e) => { e.preventDefault(); selectCliCommand(item) }
+              },
+              h('span', { className: 'skill-opt-main' },
+                h('span', { className: 'skill-opt-name' }, item.token),
+                h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述'),
+                item.inputHint && h('span', { className: 'skill-opt-hint' }, item.inputHint)
+              ),
+              h('span', { className: 'skill-opt-tag cli-opt-tag' }, 'CLI'))
+            }
+            return h('button', {
+              key: item.path || item.name,
+              type: 'button',
+              role: 'option',
+              'aria-selected': active,
+              className: `mention-option skill-option ${active ? 'is-active' : ''}`,
+              title: (item.places ?? []).join('、'),
+              onMouseDown: (e) => { e.preventDefault(); selectSkill(item) }
+            },
+            h('span', { className: 'skill-opt-main' },
+              h('span', { className: 'skill-opt-name' }, item.token || ((shownCatalog?.sigil || '/') + item.name)),
+              h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述')
+            ),
+            h('span', { className: 'skill-opt-tag' },
+              (item.scopeLabel || '个人') + (item.count > 1 ? ' ×' + item.count : '') + (shownCatalog?.delivery === 'inject' ? ' · 注入' : '')
+            ))
+          })
+        )
+      )),
+      slashMenu.hint && h('div', { className: 'skill-note skill-sigil-hint' }, slashMenu.hint)
+      ),
+
+      // 输入框
+      attachmentError && h('div', { className: 'chat-error-banner', role: 'alert' }, attachmentError),
+      cliSend.blocked && h('div', { className: 'chat-error-banner', role: 'alert' }, cliSend.blocked),
+      selectedCliCommand && cliSend.cliCommand && h('div', { className: 'cli-command-chip', role: 'status' },
+        h('span', { className: 'cli-command-chip-text' },
+          `将作为 ${skillBot?.name ?? '该成员'} 的 CLI 命令发送：${selectedCliCommand.token}`),
+        h('button', {
+          type: 'button',
+          className: 'p5-btn p5-btn-sm p5-btn-ghost',
+          'aria-label': '取消 CLI 命令',
+          onClick: () => setSelectedCliCommand(null)
+        }, h('span', null, '✕'))),
+      h('div', { className: 'composer-box', onDragOver, onDrop },
+        attachments.length > 0 && h('div', { className: 'msg-attachments', style: { marginTop: 0 } },
+          ...attachments.map((att) => h('span', { key: att.key, className: 'att-chip' },
+            att.isImage ? '🖼 ' : '📎 ',
+            att.name,
+            !att.id && !att.error && ' · 上传中',
+            att.error && h('span', { title: att.error }, ' · 上传失败'),
+            att.error && h('button', {
+              type: 'button', className: 'p5-btn p5-btn-sm p5-btn-ghost',
+              onClick: () => { setAttachmentError(''); void upload(att) }
+            }, '重试'),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm p5-btn-ghost',
+              style: { padding: '0 4px', border: 'none' },
+              'aria-label': '移除附件 ' + att.name,
+              disabled: Boolean(sending) || (!att.id && !att.error),
+              onClick: () => {
+                updateAttachments(prev => prev.filter(file => file.key !== att.key))
+                if (att.error) setAttachmentError('')
+              }
+            }, h('span', null, '✕'))
+          ))
+        ),
+        h('textarea', {
+          ref: textareaRef,
+          className: 'composer-textarea',
+          'aria-label': isDm ? `给 ${dmName} 发消息` : '群聊输入框',
+          placeholder: isDm
+            ? `输入 / 选命令或技能，或直接给 ${dmName} 发消息…（Enter 发送，Shift+Enter 换行）`
+            : '输入 / 选命令或技能，或 @ 提及成员…（Enter 发送，Shift+Enter 换行）',
+          value: draft,
+          readOnly: Boolean(sending),
+          onPaste,
+          style: { height: `${composerHeight}px` },
+          onChange: (e) => {
+            setDraft(e.target.value)
+            setCursorPos(e.target.selectionStart ?? e.target.value.length)
+            setMentionDismissed(false)
+            setSkillDismissed(false)
+          },
+          onSelect: (e) => setCursorPos(e.target.selectionStart ?? draft.length),
+          onKeyDown: onTextareaKeyDown
+        }),
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          multiple: true,
+          style: { display: 'none' },
+          onChange: (e) => { void handleFilesSelected(e.target.files); e.target.value = '' }
+        }),
+        h('div', { className: 'composer-bar' },
+          h('div', { className: 'composer-bar-left' },
+            !isDm && h('select', {
+              className: 'p5-select reply-mode-select',
+              'aria-label': '回复模式',
+              value: replySelectValue,
+              onChange: (e) => void onReplyModeChange(e.target.value)
+            },
+            h('option', { value: 'mentions' }, '回复：仅被 @ 的成员'),
+            h('option', { value: 'all' }, '回复：全体成员'),
+            ...members.map((m) => h('option', { key: m.id, value: `bot:${m.id}` }, `回复：${m.name}`))),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm p5-btn-ghost',
+              onClick: () => fileInputRef.current?.click()
+            }, h('span', null, '＋ 附件'))
+          ),
+          h('div', { className: 'composer-bar-right' },
+            editableMembers.length > 0 && (replyBot?.selection
+              ? h(ChatModelBadge, {
+                bot: replyBot, short: true, buttonRef: modelToggleRef,
+                effortOverride: effortOverrides?.[replyBot.id] ?? '',
+                'aria-label': '更改 ' + replyBot.name + ' 的型号与思考力度',
+                'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
+                onClick: event => modelPicker ? closeModelPicker() : openModelPicker(replyBot.id, event.currentTarget)
+              })
+              : h('button', {
+                type: 'button', ref: modelToggleRef, className: 'p5-model-tag composer-model-toggle',
+                'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
+                onClick: event => modelPicker ? closeModelPicker() : openModelPicker(null, event.currentTarget)
+              }, h('span', { className: 'rt-val' }, '成员型号'), h('span', { className: 'model-caret', 'aria-hidden': true }, '⌄'))),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm',
+              onClick: onStopAll
+            }, h('span', null, isDm ? '停止回复' : '停止全部')),
+            h('button', {
+              type: 'button',
+              className: 'p5-btn p5-btn-sm p5-btn-primary',
+              disabled: Boolean(sending) || unfinished || (!draft.trim() && !attachments.length),
+              onClick: handleSend
+            }, h('span', null, '发送'))
+          )
+        ),
+        modelPicker && h('div', {
+          ref: modelPickerRef, tabIndex: -1, className: 'chat-model-picker',
+          role: 'dialog', 'aria-label': '成员型号与思考力度',
+          onKeyDown: event => {
+            if (event.key === 'Escape') {
+              event.stopPropagation()
+              closeModelPicker()
+            }
+          }
+        },
+        h('div', { className: 'chat-model-picker-head' },
+          h('strong', null, editingBot?.name ?? '选择成员'),
+          h('button', { type: 'button', className: 'p5-btn p5-btn-sm', 'aria-label': '关闭型号面板',
+            onClick: () => closeModelPicker() }, h('span', null, '✕'))),
+        editingBot?.selection
+          ? h(ChatModelSettings, {
+            key: editingBot.id, bot: editingBot, groupId: group?.id,
+            manualEffort: effortOverrides?.[editingBot.id] ?? '',
+            onManualEffort: () => { void store.refreshChatState?.(group?.id) }
+          })
+          : h('div', { className: 'chat-model-picker-list' }, ...editableMembers.map(bot =>
+            h(ChatModelBadge, { key: bot.id, bot, showName: true, onClick: () => setModelPicker({ botId: bot.id }) }))))
+      )
+    )
+  })
+
+  return function ChatView() {
+    const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+    const streamTexts = useSyncExternalStore(store.subscribeStreams, store.getStreamTexts, store.getStreamTexts)
+    const [errorText, setErrorText] = useState('')
+    const [loadingMore, setLoadingMore] = useState(false)
+    const [rightOpen, setRightOpen] = useState(true)
+    const [mobileTaskOpen, setMobileTaskOpen] = useState(false)
+    const [selectedTask, setSelectedTask] = useState(null)
+    const [focusedApproval, setFocusedApproval] = useState(null)
+    const [expandedWork, setExpandedWork] = useState(null)
+    const [modelPicker, setModelPicker] = useState(null)
+    const [now, setNow] = useState(() => Date.now())
+    const themePortraits = useThemePortraits(React)
+    const jokerAvatar = useJokerAvatar(React)
+    const themeArrow = useThemeImage(React, '--p5-mod-jump-latest-arrow')
+    // Installed P5 theme publishes its comic bubble as --p5-reference-bubble; without it keep the built-in box.
+    const themeBubble = useThemeImage(React, '--p5-reference-bubble')
+
+    const layoutRef = useRef(null)
+    const composerApiRef = useRef({ quickMention: null })
+    const modelToggleRef = useRef(null)
+    const modelPickerRef = useRef(null)
+    const modelReturnFocus = useRef(null)
+
+    const closeModelPicker = useCallback((restoreFocus = true) => {
+      setModelPicker(null)
+      if (restoreFocus) (modelReturnFocus.current ?? modelToggleRef.current)?.focus()
+      modelReturnFocus.current = null
+    }, [])
+
+    function openModelPicker(botId, trigger) {
+      modelReturnFocus.current = trigger
+      setModelPicker({ botId })
+    }
+
+    useEffect(() => {
+      closeModelPicker(false)
+      setLoadingMore(false)
+      setMobileTaskOpen(false)
+      setSelectedTask(null)
+      setFocusedApproval(null)
+      setExpandedWork(null)
+    }, [snapshot.chatOpenRevision])
+    useEffect(() => {
+      if (!modelPicker) return
+      const picker = modelPickerRef.current
+      const composer = picker?.parentElement
+      const stage = composer?.closest('.stage-col')
+      if (!picker || !composer || !stage) return
+      function fitPicker() {
+        const gap = parseFloat(window.getComputedStyle(picker).getPropertyValue('--sp-2'))
+        const room = composer.getBoundingClientRect().top - Math.max(0, stage.getBoundingClientRect().top)
+        picker.style.setProperty('--model-picker-room', Math.max(64, Math.floor(room - 2 * gap)) + 'px')
+      }
+      fitPicker()
+      const resize = new ResizeObserver(fitPicker)
+      resize.observe(stage)
+      resize.observe(composer)
+      const dock = composer.parentElement
+      if (dock) resize.observe(dock)
+      window.addEventListener('resize', fitPicker)
+      picker.focus({ preventScroll: true })
+      const dismiss = event => {
+        if (!picker.contains(event.target) && !modelToggleRef.current?.contains(event.target)
+            && !modelReturnFocus.current?.contains(event.target)) closeModelPicker(false)
+      }
+      document.addEventListener('pointerdown', dismiss)
+      return () => {
+        resize.disconnect()
+        window.removeEventListener('resize', fitPicker)
+        document.removeEventListener('pointerdown', dismiss)
+      }
+    }, [modelPicker, closeModelPicker])
+
+    const [memberColWidth, setMemberColWidth, resetMemberColWidth] = useResizableSize
+      ? useResizableSize({ storageKey: 'p5-bots.size.chat-member-col', defaultSize: 248, min: 180, max: 480 })
+      : [248, () => {}, () => {}]
+    const [taskColWidth, setTaskColWidth, resetTaskColWidth] = useResizableSize
+      ? useResizableSize({ storageKey: 'p5-bots.size.chat-task-col', defaultSize: window.innerWidth >= 1500 ? 400 : 360, min: 260, max: 480 })
+      : [360, () => {}, () => {}]
+    const [composerHeight, setComposerHeight, resetComposerHeight] = useResizableSize
+      ? useResizableSize({ storageKey: 'p5-bots.size.chat-composer-h', defaultSize: 96, min: 56, max: 520 })
+      : [96, () => {}, () => {}]
+
+    useEffect(() => store.retainStream(), [])
+
+    const chatState = snapshot.chatState
+    const active = chatState?.active
+    const group = active?.group
+    const groupId = group?.id
+    const chatKey = groupId && (!snapshot.activeTargetId || snapshot.activeTargetId === groupId)
+      ? groupId + ':' + snapshot.chatOpenRevision : null
+    const chatScroll = useChatScroll(chatKey)
+    const jumpRequest = useRef(0)
+    const bots = chatState?.bots ?? snapshot.rosterBots ?? []
+    const groups = chatState?.groups ?? []
+    const botLoad = chatState?.botLoad ?? {}
+    const [openLoadTip, setOpenLoadTip] = useState('')
+    const loadTipProps = (key) => ({
+      loadTipOpen: openLoadTip === key,
+      onLoadEnter: () => setOpenLoadTip(key),
+      onLoadLeave: () => setOpenLoadTip((cur) => (cur === key ? '' : cur))
+    })
+
+    const isDm = isDmGroup(group)
+    const dmBotId = isDm ? dmBotIdFromGroup(group) : ''
+
+    useEffect(() => {
+      const id = setInterval(() => setNow(Date.now()), 60_000)
+      return () => clearInterval(id)
+    }, [])
+
+    const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
+    const portraitMap = useMemo(() => assignPortraitMap(bots), [bots])
+    const members = group?.members ?? []
+    const [sessionTarget, setSessionTarget] = useState(null)
+    useEffect(() => setSessionTarget(null), [groupId, snapshot.chatOpenRevision])
+    const sessionMember = sessionTarget?.groupId === groupId
+      ? members.find(member => member.id === sessionTarget?.botId) : null
+    function openSessionChange(botId) {
+      setSessionTarget({ groupId, botId })
+    }
+    async function changeSession(action, value) {
+      const { groupId: targetGroup, botId } = sessionTarget
+      const body = action === 'rotate' ? { mode: value } : { sessionId: value }
+      try {
+        await botsJsonFetch(BOTS_CHAT_API + '/' + action + '-session', { groupId: targetGroup, botId, ...body })
+      } finally {
+        if (store.getSnapshot().activeTargetId === targetGroup) void store.refreshChatState(targetGroup).catch(() => {})
+      }
+    }
+    const memberNames = useMemo(() => members.map((m) => m.name), [members])
+    const memberStates = useMemo(
+      () => deriveMemberStates(members, active?.turns, active?.approvals),
+      [members, active?.turns, active?.approvals]
+    )
+
+    const dmBot = dmBotId ? botsById.get(dmBotId) : null
+    const dmName = dmBot?.name ?? group?.name ?? members[0]?.name ?? '成员'
+    const dmStatus = dmBotId ? (memberStates.get(dmBotId) ?? (dmBot?.paused ? 'paused' : 'idle')) : 'idle'
+    const dmLoad = dmBotId ? deriveBotConcurrency(botLoad, dmBotId, group?.id) : null
+
+    const timeline = useMemo(
+      () => buildTimeline({
+        messages: active?.messages ?? [],
+        turns: active?.turns ?? [],
+        handoffs: active?.handoffs ?? [],
+        hasMore: active?.hasMore
+      }),
+      [active?.messages, active?.turns, active?.handoffs, active?.hasMore]
+    )
+
+    const handleQuickMention = useCallback((botName) => {
+      composerApiRef.current?.quickMention?.(botName)
+    }, [])
+
+    const onDragOver = useCallback(event => {
+      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
+    }, [])
+
+    const onDrop = useCallback(event => {
+      const files = transferFiles(event.dataTransfer)
+      if (!files.length) return
+      event.preventDefault()
+      composerApiRef.current?.handleFilesSelected?.(files)
+    }, [])
 
     const handleStopAll = useCallback(async () => {
       if (!group) return
@@ -1066,10 +1525,12 @@ export function createChatView(React, deps = {}) {
       const request = ++jumpRequest.current
       const operationId = event.actor.operationId
       const matchingTurn = operationId && active.turns.find(turn => turn.operationId === operationId)
-      const sequence = matchingTurn?.rootSequence ?? event.messageSequence
+      const sequence = event.rootSequence ?? matchingTurn?.rootSequence ?? event.messageSequence
       const marker = '[data-task-sequence="' + event.messageSequence + '"]'
       const turn = operationId && '[data-turn-op="' + CSS.escape(operationId) + '"]'
       const pages = []
+      const olderTurns = []
+      const olderHandoffs = []
       let before = active.messages[0]?.sequence
       let hasMore = active.hasMore
       const current = () => request === jumpRequest.current && stillInChat(controller)
@@ -1078,11 +1539,13 @@ export function createChatView(React, deps = {}) {
           const older = await loadBefore(before)
           if (!older.messages?.length) break
           pages.unshift(older.messages)
+          if (older.turns?.length) olderTurns.unshift(...older.turns)
+          if (older.handoffs?.length) olderHandoffs.unshift(...older.handoffs)
           before = older.messages[0].sequence
           hasMore = older.hasMore
         }
         if (!current()) return
-        if (pages.length) store.mergeOlderMessages(groupId, pages.flat(), hasMore)
+        if (pages.length) store.mergeOlderMessages(groupId, pages.flat(), hasMore, olderTurns, olderHandoffs)
         chatScroll.setTarget({ controller, turn, marker })
       } catch (error) { if (current()) setErrorText(error.message) }
     }
@@ -1097,123 +1560,17 @@ export function createChatView(React, deps = {}) {
         const older = await loadBefore(firstSeq)
         if (!stillInChat(controller)) return
         controller.beforePrepend()
-        store.mergeOlderMessages(groupId, older.messages ?? [], Boolean(older.hasMore))
+        store.mergeOlderMessages(
+          groupId,
+          older.messages ?? [],
+          Boolean(older.hasMore),
+          older.turns ?? [],
+          older.handoffs ?? []
+        )
       } catch (error) {
         if (stillInChat(controller)) setErrorText(error.message)
       } finally {
         if (stillInChat(controller)) setLoadingMore(false)
-      }
-    }
-
-    const upload = useCallback(async ({ key, file, name }) => {
-      updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error: '' } : att))
-      try {
-        const dataBase64 = await readChatFileAsBase64(file)
-        const res = await botsJsonFetch(BOTS_CHAT_API + '/attachments', {
-          groupId, name, mime: file.type, dataBase64
-        })
-        if (!res.attachment?.id) throw new Error('上传未返回附件')
-        updateAttachments(prev => prev.map(att => att.key === key ? { ...res.attachment, key } : att))
-      } catch (err) {
-        const error = err.message
-        updateAttachments(prev => prev.map(att => att.key === key ? { ...att, error } : att))
-        setAttachmentError(`${name}：${error}`)
-      }
-    }, [groupId, setAttachmentError, updateAttachments])
-
-    const handleFilesSelected = useCallback((fileList, pasted = false) => {
-      if (!groupId || !fileList?.length) return
-      const pending = []
-      const errors = []
-      const date = new Date()
-      for (const file of fileList) {
-        let name = file.name
-        if (pasted && file.type === 'image/png' && (!name || name === 'image.png')) {
-          const second = Math.floor(date.getTime() / 1000)
-          if (pastedImages.second !== second) pastedImages = { second, count: 0 }
-          const number = ++pastedImages.count
-          const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(value => String(value).padStart(2, '0')).join('')
-          name = `粘贴的图片-${time}${number > 1 ? `-${number}` : ''}.png`
-        }
-        if (file.size > MAX_ATTACHMENT_BYTES || file.size === 0) {
-          errors.push(`${name}：${file.size ? '单个附件不能超过 20 MiB' : '文件为空'}`)
-          continue
-        }
-        pending.push({ key: ++nextFileKey, file, name, isImage: file.type.startsWith('image/') })
-      }
-      setAttachmentError(errors.join('；'))
-      updateAttachments(prev => [...prev, ...pending])
-      for (const entry of pending) void upload(entry)
-    }, [groupId, setAttachmentError, updateAttachments, upload])
-
-    const onPaste = event => {
-      const files = transferFiles(event.clipboardData)
-      if (!files.length) return
-      event.preventDefault()
-      handleFilesSelected(files, true)
-    }
-    const onDragOver = event => {
-      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
-    }
-    const onDrop = event => {
-      const files = transferFiles(event.dataTransfer)
-      if (!files.length) return
-      event.preventDefault()
-      handleFilesSelected(files)
-    }
-
-    const onTextareaKeyDown = (e) => {
-      if (!isDm && mentionTrigger && mentionCandidates.length > 0) {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault()
-          setMentionIndex((i) => (i + 1) % mentionCandidates.length)
-          return
-        }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault()
-          setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length)
-          return
-        }
-        if (e.key === 'Enter' || e.key === 'Tab') {
-          e.preventDefault()
-          selectMention(mentionCandidates[mentionIndex])
-          return
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          setMentionDismissed(true)
-          return
-        }
-      }
-      if (slashTrigger && !mentionTrigger) {
-        if (menuEntries.length > 0) {
-          if (e.key === 'ArrowDown') {
-            e.preventDefault()
-            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, 1))
-            return
-          }
-          if (e.key === 'ArrowUp') {
-            e.preventDefault()
-            setMenuIndex((i) => stepMenuIndex(i, menuEntries.length, -1))
-            return
-          }
-          if (e.key === 'Enter' || e.key === 'Tab') {
-            e.preventDefault()
-            const entry = menuEntries[menuIndex]
-            if (entry?.kind === 'cli') selectCliCommand(entry.item)
-            else if (entry) selectSkill(entry.item)
-            return
-          }
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          setSkillDismissed(true)
-          return
-        }
-      }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault()
-        void handleSend()
       }
     }
 
@@ -1243,10 +1600,6 @@ export function createChatView(React, deps = {}) {
     const columnWidth = isDm ? memberColWidth : taskColWidth
     const minColumn = isDm ? 180 : 260
     const queuedCount = (active?.turns ?? []).filter((t) => t.status === 'queued').length
-    const replySelectValue = group.replyMode?.kind === 'bot' ? `bot:${group.replyMode.botId}` : (group.replyMode?.kind ?? 'mentions')
-    const replyBot = isDm ? dmBot : botsById.get(group.replyMode?.botId)
-    const editingBot = modelPicker && botsById.get(modelPicker.botId)
-    const editableMembers = members.map(({ id }) => botsById.get(id)).filter(bot => bot?.selection)
 
     return h('div', {
       ref: layoutRef,
@@ -1374,7 +1727,7 @@ export function createChatView(React, deps = {}) {
 
         ...timeline.map((item) => {
           if (item.kind === 'owner-message') {
-            return h(OwnerBubble, { key: item.key, message: item.message, memberNames, jokerAvatar })
+            return h(OwnerBubble, { key: item.key, message: item.message, memberNames, jokerAvatar, themeBubble, now })
           }
           if (item.kind === 'task-event') {
             return renderTaskChatEvent(h, item, openTask)
@@ -1399,25 +1752,28 @@ export function createChatView(React, deps = {}) {
           const name = bot?.name ?? turn?.botName
           const followUp = turn?.trigger || turn?.taskFollowUp
           const noPublicReply = turn?.noPublicReply === true
-          const worked = item.kind === 'quiet-turn' && !noPublicReply && (turn.tools?.length || taskActivityOps.has(turn.operationId))
+          const hasTurnTools = Boolean(turn?.tools?.length || (turn?.toolSummary?.count > 0))
+          const worked = item.kind === 'quiet-turn' && !noPublicReply && (hasTurnTools || taskActivityOps.has(turn.operationId))
           const expanded = expandedWork === turn?.operationId
+          const turnRound = turn && 'round' in turn ? turn.round : sessionRound(active?.turns ?? [], turn)
           const card = item.kind === 'quiet-turn' && !worked && !noPublicReply
             ? h('div', { className: 'status-quiet-row', 'data-quiet-bot': botId, 'data-turn-op': turn.operationId },
-                name + ' · 没什么要说的')
+                name + ' · 没什么要说的' + (turn?.endedAt ? ' · ' + formatTimeClock(turn.endedAt, now) : ''))
             : h(TurnCard, {
             turn,
             retrySource: item.retrySource,
             message: item.message,
-            streamText: turn ? streamTexts[turn.operationId] : '',
+            streamText: turn?.status === 'running' ? streamTexts[turn.operationId] : '',
             bot: botsById.get(botId),
             portraitIndex: portraitMap.get(botId),
             themePortraits,
+            themeBubble,
             memberNames,
             now,
             isDm,
             groupId: group.id,
             botLoad,
-            sessionTurns: active?.turns ?? [],
+            round: turnRound,
             globalDefault: chatState?.contextLimitDefault,
             onStopBot: handleStopBot,
             onRetry: handleRetry,
@@ -1486,259 +1842,32 @@ export function createChatView(React, deps = {}) {
 
         errorText && h('div', { className: 'chat-error-banner', role: 'alert' }, errorText),
 
-        !isDm && mentionTrigger && mentionCandidates.length > 0 && h('div', {
-          className: 'mention-popover',
-          role: 'listbox',
-          'aria-label': '@ 提及补全'
-        },
-        h('div', { className: 'mention-pop-head' },
-          h('span', null, '提及成员'),
-          h('span', null, '↑↓ 选择 · Enter 确认')
-        ),
-        h('div', { className: 'mention-list' },
-          ...mentionCandidates.map((cand, idx) => {
-            const candLoad = cand.isAll ? null : deriveBotConcurrency(botLoad, cand.id, group.id)
-            const candHint = cand.isAll
-              ? cand.hint
-              : (cand.status === 'queued' && candLoad?.waitingText ? `排队 · ${candLoad.waitingText}` : statusLabelOf(cand.status))
-            return h('button', {
-              key: cand.key,
-              type: 'button',
-              role: 'option',
-              'aria-selected': idx === mentionIndex,
-              className: `mention-option ${idx === mentionIndex ? 'is-active' : ''}`,
-              title: candLoad?.tooltip || undefined,
-              onMouseDown: (e) => { e.preventDefault(); selectMention(cand) }
-            },
-            h('span', { className: 'mention-opt-left' },
-              cand.isAll
-                ? h('span', { className: 'p5-section-tag' }, h('span', null, '全体'))
-                : renderMaskAvatar(h, {
-                  avatar: botsById.get(cand.id)?.avatar, botId: cand.id, name: cand.name,
-                  portraitIndex: portraitMap.get(cand.id), themePortraits, size: 'xs', selected: idx === mentionIndex,
-                  loadText: candLoad?.badgeText, loadTitle: candLoad?.tooltip
-                }),
-              h('span', { className: 'mention-opt-name' }, cand.label),
-              !cand.isAll && h(ModelBadge, { bot: { runtimeKind: cand.runtimeKind, runtimeLabel: cand.runtimeLabel }, compact: true })
-            ),
-            h('span', { className: 'mention-opt-hint' }, candHint))
-          })
-        )),
-
-        slashTrigger && !mentionTrigger && h('div', {
-          className: 'mention-popover skill-popover',
-          role: 'listbox',
-          'aria-label': '命令与技能'
-        },
-        h('div', { className: 'mention-pop-head skill-pop-head' },
-          skillBot && renderMaskAvatar(h, {
-            avatar: skillBot.avatar, botId: skillBot.id, name: skillBot.name,
-            portraitIndex: portraitMap.get(skillBot.id), themePortraits, size: 'xs'
-          }),
-          h('span', null, skillBot
-            ? `${skillBot.name} · ${shownCatalog?.runtimeLabel || skillBot.runtimeLabel || '运行方式'}`
-            : '技能'),
-          skillBotId && h('button', {
-            type: 'button',
-            className: 'p5-btn p5-btn-sm p5-btn-ghost skill-refresh',
-            'aria-label': '刷新技能',
-            onMouseDown: (e) => e.preventDefault(),
-            onClick: refreshSkills
-          }, h('span', null, skillLoading ? '读取中' : '刷新'))
-        ),
-        (() => {
-          const skillsHidden = isCodexBot && slashTrigger.sigil === '/'
-          const note = !skillBot
-            ? menuTarget.hint
-            : !shownCatalog
-              ? '正在读取技能…'
-              : shownCatalog.supported === false
-                ? (shownCatalog.reason || '技能列表暂时读不了')
-                : menuEntries.length > 0
-                  ? (shownCatalog.delivery === 'inject' && slashMenu.sections[1].items.length > 0
-                    ? '只聊：选中后把技能正文写进消息' : '')
-                  : skillsHidden
-                    ? '没有匹配的 CLI 命令'
-                    : !(shownCatalog.skills ?? []).length
-                      ? (shownCatalog.reason || '这只成员还没有可用的技能')
-                      : '没有匹配的技能'
-          return note ? h('div', { className: 'skill-note' }, note) : null
-        })(),
-        ...slashMenu.sections.filter(section => section.visible && (section.items.length > 0 || section.note)).map(section => h(React.Fragment, { key: section.kind },
-          h('div', { className: 'skill-group-head' }, section.title),
-          section.note && h('div', { className: 'skill-note skill-group-note' }, section.note),
-          section.items.length > 0 && h('div', { className: 'mention-list' },
-            ...section.items.map((item, idx) => {
-              const index = section.kind === 'cli' ? idx : cliEntryCount + idx
-              const active = index === menuIndex
-              if (section.kind === 'cli') {
-                return h('button', {
-                  key: item.token || item.name,
-                  type: 'button',
-                  role: 'option',
-                  'aria-selected': active,
-                  className: `mention-option skill-option cli-option ${active ? 'is-active' : ''}`,
-                  onMouseDown: (e) => { e.preventDefault(); selectCliCommand(item) }
-                },
-                h('span', { className: 'skill-opt-main' },
-                  h('span', { className: 'skill-opt-name' }, item.token),
-                  h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述'),
-                  item.inputHint && h('span', { className: 'skill-opt-hint' }, item.inputHint)
-                ),
-                h('span', { className: 'skill-opt-tag cli-opt-tag' }, 'CLI'))
-              }
-              return h('button', {
-                key: item.path || item.name,
-                type: 'button',
-                role: 'option',
-                'aria-selected': active,
-                className: `mention-option skill-option ${active ? 'is-active' : ''}`,
-                title: (item.places ?? []).join('、'),
-                onMouseDown: (e) => { e.preventDefault(); selectSkill(item) }
-              },
-              h('span', { className: 'skill-opt-main' },
-                h('span', { className: 'skill-opt-name' }, item.token || ((shownCatalog?.sigil || '/') + item.name)),
-                h('span', { className: 'skill-opt-desc' }, item.description || '暂无描述')
-              ),
-              h('span', { className: 'skill-opt-tag' },
-                (item.scopeLabel || '个人') + (item.count > 1 ? ' ×' + item.count : '') + (shownCatalog?.delivery === 'inject' ? ' · 注入' : '')
-              ))
-            })
-          )
-        )),
-        slashMenu.hint && h('div', { className: 'skill-note skill-sigil-hint' }, slashMenu.hint)
-        ),
-
-        // 输入框
-        attachmentError && h('div', { className: 'chat-error-banner', role: 'alert' }, attachmentError),
-        cliSend.blocked && h('div', { className: 'chat-error-banner', role: 'alert' }, cliSend.blocked),
-        selectedCliCommand && cliSend.cliCommand && h('div', { className: 'cli-command-chip', role: 'status' },
-          h('span', { className: 'cli-command-chip-text' },
-            `将作为 ${skillBot?.name ?? '该成员'} 的 CLI 命令发送：${selectedCliCommand.token}`),
-          h('button', {
-            type: 'button',
-            className: 'p5-btn p5-btn-sm p5-btn-ghost',
-            'aria-label': '取消 CLI 命令',
-            onClick: () => setSelectedCliCommand(null)
-          }, h('span', null, '✕'))),
-        h('div', { className: 'composer-box', onDragOver, onDrop },
-          attachments.length > 0 && h('div', { className: 'msg-attachments', style: { marginTop: 0 } },
-            ...attachments.map((att) => h('span', { key: att.key, className: 'att-chip' },
-              att.isImage ? '🖼 ' : '📎 ',
-              att.name,
-              !att.id && !att.error && ' · 上传中',
-              att.error && h('span', { title: att.error }, ' · 上传失败'),
-              att.error && h('button', {
-                type: 'button', className: 'p5-btn p5-btn-sm p5-btn-ghost',
-                onClick: () => { setAttachmentError(''); void upload(att) }
-              }, '重试'),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm p5-btn-ghost',
-                style: { padding: '0 4px', border: 'none' },
-                'aria-label': '移除附件 ' + att.name,
-                disabled: Boolean(sending) || (!att.id && !att.error),
-                onClick: () => {
-                  updateAttachments(prev => prev.filter(file => file.key !== att.key))
-                  if (att.error) setAttachmentError('')
-                }
-              }, h('span', null, '✕'))
-            ))
-          ),
-          h('textarea', {
-            ref: textareaRef,
-            className: 'composer-textarea',
-            'aria-label': isDm ? `给 ${dmName} 发消息` : '群聊输入框',
-            placeholder: isDm
-              ? `输入 / 选命令或技能，或直接给 ${dmName} 发消息…（Enter 发送，Shift+Enter 换行）`
-              : '输入 / 选命令或技能，或 @ 提及成员…（Enter 发送，Shift+Enter 换行）',
-            value: draft,
-            readOnly: Boolean(sending),
-            onPaste,
-            style: { height: `${composerHeight}px` },
-            onChange: (e) => {
-              setDraft(e.target.value)
-              setCursorPos(e.target.selectionStart ?? e.target.value.length)
-              setMentionDismissed(false)
-              setSkillDismissed(false)
-            },
-            onSelect: (e) => setCursorPos(e.target.selectionStart ?? draft.length),
-            onKeyDown: onTextareaKeyDown
-          }),
-          h('input', {
-            ref: fileInputRef,
-            type: 'file',
-            multiple: true,
-            style: { display: 'none' },
-            onChange: (e) => { void handleFilesSelected(e.target.files); e.target.value = '' }
-          }),
-          h('div', { className: 'composer-bar' },
-            h('div', { className: 'composer-bar-left' },
-              !isDm && h('select', {
-                className: 'p5-select reply-mode-select',
-                'aria-label': '回复模式',
-                value: replySelectValue,
-                onChange: (e) => void handleReplyModeChange(e.target.value)
-              },
-              h('option', { value: 'mentions' }, '回复：仅被 @ 的成员'),
-              h('option', { value: 'all' }, '回复：全体成员'),
-              ...members.map((m) => h('option', { key: m.id, value: `bot:${m.id}` }, `回复：${m.name}`))),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm p5-btn-ghost',
-                onClick: () => fileInputRef.current?.click()
-              }, h('span', null, '＋ 附件'))
-            ),
-            h('div', { className: 'composer-bar-right' },
-              editableMembers.length > 0 && (replyBot?.selection
-                ? h(ChatModelBadge, {
-                  bot: replyBot, short: true, buttonRef: modelToggleRef,
-                  effortOverride: active?.effortOverrides?.[replyBot.id] ?? '',
-                  'aria-label': '更改 ' + replyBot.name + ' 的型号与思考力度',
-                  'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
-                  onClick: event => modelPicker ? closeModelPicker() : openModelPicker(replyBot.id, event.currentTarget)
-                })
-                : h('button', {
-                  type: 'button', ref: modelToggleRef, className: 'p5-model-tag composer-model-toggle',
-                  'aria-haspopup': 'dialog', 'aria-expanded': Boolean(modelPicker),
-                  onClick: event => modelPicker ? closeModelPicker() : openModelPicker(null, event.currentTarget)
-                }, h('span', { className: 'rt-val' }, '成员型号'), h('span', { className: 'model-caret', 'aria-hidden': true }, '⌄'))),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm',
-                onClick: handleStopAll
-              }, h('span', null, isDm ? '停止回复' : '停止全部')),
-              h('button', {
-                type: 'button',
-                className: 'p5-btn p5-btn-sm p5-btn-primary',
-                disabled: Boolean(sending) || unfinished || (!draft.trim() && !attachments.length),
-                onClick: handleSend
-              }, h('span', null, '发送'))
-            )
-          ),
-          modelPicker && h('div', {
-            ref: modelPickerRef, tabIndex: -1, className: 'chat-model-picker',
-            role: 'dialog', 'aria-label': '成员型号与思考力度',
-            onKeyDown: event => {
-              if (event.key === 'Escape') {
-                event.stopPropagation()
-                closeModelPicker()
-              }
-            }
-          },
-          h('div', { className: 'chat-model-picker-head' },
-            h('strong', null, editingBot?.name ?? '选择成员'),
-            h('button', { type: 'button', className: 'p5-btn p5-btn-sm', 'aria-label': '关闭型号面板',
-              onClick: () => closeModelPicker() }, h('span', null, '✕'))),
-          editingBot?.selection
-            ? h(ChatModelSettings, {
-              key: editingBot.id, bot: editingBot, groupId: group?.id,
-              manualEffort: active?.effortOverrides?.[editingBot.id] ?? '',
-              onManualEffort: () => { void store.refreshChatState?.(group?.id) }
-            })
-            : h('div', { className: 'chat-model-picker-list' }, ...editableMembers.map(bot =>
-              h(ChatModelBadge, { key: bot.id, bot, showName: true, onClick: () => setModelPicker({ botId: bot.id }) }))))
-        )
+        h(ChatComposer, {
+          group,
+          groupId,
+          isDm,
+          dmBot,
+          dmBotId,
+          dmName,
+          members,
+          botsById,
+          portraitMap,
+          themePortraits,
+          memberStates,
+          botLoad,
+          composerHeight,
+          effortOverrides: active?.effortOverrides,
+          modelPicker,
+          modelToggleRef,
+          modelPickerRef,
+          openModelPicker,
+          closeModelPicker,
+          setModelPicker,
+          onReplyModeChange: handleReplyModeChange,
+          onStopAll: handleStopAll,
+          onError: setErrorText,
+          apiRef: composerApiRef
+        })
       )
     ),
 

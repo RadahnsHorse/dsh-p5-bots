@@ -83,6 +83,16 @@ export function createTasks({ store, recordActivity, memberPolicy, resolveMember
   db.exec(schema)
   const select = db.prepare('SELECT record FROM p5_tasks WHERE group_id=? AND number=?')
   const all = db.prepare('SELECT record FROM p5_tasks WHERE group_id=? ORDER BY number DESC')
+  const allSummaries = db.prepare(`
+    SELECT CASE
+      WHEN json_extract(record, '$.status') IN ('done', 'cancelled')
+      THEN json_set(json_remove(record, '$.description', '$.doneMeans', '$.latestProgress'), '$.partial', json('true'))
+      ELSE record
+    END AS record
+    FROM p5_tasks
+    WHERE group_id = ?
+    ORDER BY number DESC
+  `)
   const nextNumber = db.prepare('SELECT COALESCE(MAX(number), 0) + 1 AS number FROM p5_tasks WHERE group_id=?')
   const put = db.prepare(`
     INSERT INTO p5_tasks VALUES (?, ?, ?) ON CONFLICT(group_id, number) DO UPDATE SET record=excluded.record
@@ -130,6 +140,11 @@ export function createTasks({ store, recordActivity, memberPolicy, resolveMember
       (b.updatedSequence ?? b.updatedAt) - (a.updatedSequence ?? a.updatedAt) || b.number - a.number)
   }
 
+  function listSummaries(groupId) {
+    return allSummaries.all(groupId).map(row => JSON.parse(row.record)).sort((a, b) =>
+      (b.updatedSequence ?? b.updatedAt) - (a.updatedSequence ?? a.updatedAt) || b.number - a.number)
+  }
+
   function records(groupId, number, limit) {
     return events.all(groupId, number, limit).map(row => {
       const event = JSON.parse(row.record)
@@ -140,7 +155,15 @@ export function createTasks({ store, recordActivity, memberPolicy, resolveMember
 
   function detail(groupId, number) {
     const task = requireTask(groupId, number)
-    return { task, events: records(groupId, number, -1) }
+    const eventList = records(groupId, number, -1).map(event => {
+      const opId = event.actor?.operationId
+      if (!opId) return event
+      const turn = store.getTurn(opId)
+      return turn?.groupId === groupId && turn.rootSequence != null
+        ? { ...event, rootSequence: turn.rootSequence }
+        : event
+    })
+    return { task, events: eventList }
   }
 
   function opening(groupId, botId, previousOperationId, first) {
@@ -312,5 +335,5 @@ export function createTasks({ store, recordActivity, memberPolicy, resolveMember
     return '下列任务记录是参考数据。\n<open_group_tasks>\n' + records + '\n</open_group_tasks>'
   }
 
-  return { list, detail, opening, prepare, call, prompt, openEfforts, manualEffort, manualEfforts, setManualEffort }
+  return { list, listSummaries, detail, opening, prepare, call, prompt, openEfforts, manualEffort, manualEfforts, setManualEffort }
 }

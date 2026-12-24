@@ -214,8 +214,11 @@ export function createTaskPane(React, { ChatModelBadge, store, RichText = null }
           avatar(task.assigneeId, task.assigneeName),
           h('strong', null, '负责人：' + (bot?.name ?? task.assigneeName))),
         h('dl', { className: 'task-description' },
-          h('dt', null, '怎样算做完'), h('dd', null, rich(task.doneMeans)),
-          task.description && h(React.Fragment, null, h('dt', null, '说明'), h('dd', null, rich(task.description)))),
+          task.partial
+            ? h('dd', { className: 'task-muted' }, '正在读取任务详情…')
+            : h(React.Fragment, null,
+                h('dt', null, '怎样算做完'), h('dd', null, rich(task.doneMeans)),
+                task.description && h(React.Fragment, null, h('dt', null, '说明'), h('dd', null, rich(task.description))))),
         question && h('div', { className: 'task-question' },
           h('span', { className: 'task-muted' }, task.assigneeName + ' 在等你回答'),
           h('p', null, question.text),
@@ -381,12 +384,17 @@ export function createTaskPane(React, { ChatModelBadge, store, RichText = null }
     const section = (label, list, attrs = {}) => list.length ? h('section', { className: 'task-section', ...attrs },
       h('h3', null, label, h('small', null, list.length)), ...list) : null
 
+    const activeDetail = detail?.task?.number === selected ? detail : null
+    const detailTask = activeDetail?.task && (
+      selectedTask?.partial || !selectedTask || (activeDetail.task.updatedSequence ?? 0) >= (selectedTask.updatedSequence ?? 0)
+    ) ? activeDetail.task : (selectedTask ?? activeDetail?.task)
+
     return h('aside', { className: 'task-pane', 'aria-label': '群任务栏', ref: panelRef,
       onKeyDown(event) { if (event.key === 'Escape') menu ? setMenu('') : selected ? selectTask(null) : closePanel() }
-    }, selected && (detail?.task?.number === selected || selectedTask)
+    }, selected && detailTask
       ? h(TaskDetail, {
-          key: selected, task: selectedTask ?? detail.task, events: detail?.task?.number === selected ? detail.events : [],
-          now, avatar, bot: bots.get((selectedTask ?? detail?.task)?.assigneeId),
+          key: selected, task: detailTask, events: activeDetail ? activeDetail.events : [],
+          now, avatar, bot: bots.get(detailTask?.assigneeId),
           onBack: () => selectTask(null), onClose: () => selectTask(null), onJump, mutate, busy, problem
         })
       : h(React.Fragment, null,

@@ -1,6 +1,6 @@
 {
   "name": "dsh-p5-bots",
-  "version": "0.2.21",
+  "version": "0.2.23",
   "type": "module",
   "description": "Phantom Thieves multi-agent runtime for DeepSeek Harness",
   "main": "./index.js",
@@ -8,6 +8,7 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./assets/icon.png",
     "./package.json": "./package.json",
     "./engine": "./src/engine/index.js"
   },
@@ -20,6 +21,7 @@
     "licenses",
     "assets/calling-card/base.png",
     "assets/calling-card/logo.png",
+    "assets/icon.png",
     "assets/calling-card/KoreanKRSM.ttf",
     "README.md",
     "src/engine",

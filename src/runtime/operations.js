@@ -149,7 +149,6 @@ export function createBotRuntime({
       run.auditWrites.add(write)
       void write.then(() => run.auditWrites.delete(write))
     }
-    emit(run, { type: 'approval', data: record })
     if (run.toolEvents++ < 160) {
       flush(run)
       emit(run, {

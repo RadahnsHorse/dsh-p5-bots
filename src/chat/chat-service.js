@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { GroupEngine, MentionError, SqliteStore } from '../engine/index.js'
 import { handoffReader, handoffWriter } from '../engine/handoff.js'
 import { ownerCommandTarget } from '../engine/mentions.js'
-import { assignPortraitMap } from '../runtime/capabilities.js'
+import { assignPortraitMap, isToolFailure, toolCategory } from '../runtime/capabilities.js'
 import { commandText, parseCliCommand, unsupportedCliCommands } from '../runtime/cli-commands.js'
 import { availableDshSkill, isDshRuntime } from '../runtime/dsh-slash.js'
 import { workspaceDir } from '../runtime/host.js'
@@ -39,6 +39,32 @@ function safeAttachmentMime(mime, ext) {
   const type = typeof mime === 'string' ? mime.split(';', 1)[0].trim().toLowerCase() : ''
   return /^[a-z0-9!#$&^_.+-]{1,60}\/[a-z0-9!#$&^_.+-]{1,60}$/.test(type)
     ? type : (MIME_MAP[ext] ?? 'application/octet-stream')
+}
+
+function summarizeSettledTools(tools) {
+  const list = Array.isArray(tools) ? tools : []
+  if (!list.length) return { count: 0, text: ' ✓', failed: false }
+  const finished = { command: 0, read: 0, write: 0, other: 0 }
+  let failures = 0
+  for (const tool of list) {
+    const count = tool.fileCount ?? 1
+    finished[toolCategory(tool.name, tool.kind)] += count
+    if (isToolFailure(tool.status)) failures++
+  }
+  const parts = [
+    finished.command && `已运行 ${finished.command} 条命令`,
+    finished.read && `已读取 ${finished.read} 个文件`,
+    finished.write && `已修改 ${finished.write} 个文件`,
+    finished.other && `调用了 ${finished.other} 个工具`
+  ].filter(Boolean).join(' 和 ')
+  const suffix = failures ? ` · ${failures} 个失败` : ' ✓'
+  return { count: list.length, text: parts + suffix, failed: failures > 0 }
+}
+
+function trimClosedTask(task) {
+  if (!task || (task.status !== 'done' && task.status !== 'cancelled')) return task
+  const { description, doneMeans, latestProgress, ...summary } = task
+  return { ...summary, partial: true }
 }
 
 function createMetaTables(db) {
@@ -122,7 +148,11 @@ export function createChatService({
       tools_json = excluded.tools_json
   `)
   const stmtGetTurnMeta = metaDb.prepare('SELECT operation_id, started_at, ended_at, tools_json FROM p5_chat_turn_meta WHERE operation_id = ?')
-  const stmtListTurnMeta = metaDb.prepare('SELECT operation_id, started_at, ended_at, tools_json FROM p5_chat_turn_meta')
+  const stmtListTurnMetaByOps = metaDb.prepare(`
+    SELECT operation_id, started_at, ended_at, tools_json
+    FROM p5_chat_turn_meta
+    WHERE operation_id IN (SELECT value FROM json_each(?))
+  `)
   const stmtSaveTurnDetails = metaDb.prepare(`
     INSERT INTO p5_chat_turn_meta (operation_id, ended_at, reasoning, reasoning_form, process, process_trace)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -134,15 +164,17 @@ export function createChatService({
       process_trace = excluded.process_trace
   `)
   const stmtGetProcess = metaDb.prepare(`
-    SELECT reasoning, reasoning_form, process, process_trace FROM p5_chat_turn_meta WHERE operation_id = ?
+    SELECT reasoning, reasoning_form, process, process_trace, tools_json FROM p5_chat_turn_meta WHERE operation_id = ?
   `)
   const stmtAddHandoff = metaDb.prepare(`
     INSERT INTO p5_chat_handoffs (group_id, root_sequence, message_sequence, source_bot_id, target_bot_ids_json, hop, used, max_hops)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `)
-  const stmtListHandoffs = metaDb.prepare(`
+  const stmtListHandoffsBySeqs = metaDb.prepare(`
     SELECT id, group_id, root_sequence, message_sequence, source_bot_id, target_bot_ids_json, hop, used, max_hops
-    FROM p5_chat_handoffs WHERE group_id = ? ORDER BY message_sequence ASC, id ASC
+    FROM p5_chat_handoffs
+    WHERE group_id = ? AND message_sequence IN (SELECT value FROM json_each(?))
+    ORDER BY message_sequence ASC, id ASC
   `)
   const stmtInsertAttachment = metaDb.prepare(`
     INSERT INTO p5_chat_attachments (id, group_id, message_sequence, name, mime, size, is_image, rel_path, created_at)
@@ -151,7 +183,11 @@ export function createChatService({
   const stmtBindAttachment = metaDb.prepare('UPDATE p5_chat_attachments SET message_sequence = ? WHERE id = ? AND group_id = ? AND message_sequence IS NULL')
   const stmtGetAttachment = metaDb.prepare('SELECT * FROM p5_chat_attachments WHERE id = ?')
   const stmtTurnAttachments = metaDb.prepare('SELECT * FROM p5_chat_attachments WHERE group_id = ? AND message_sequence = ? ORDER BY rowid')
-  const stmtListGroupAttachments = metaDb.prepare('SELECT * FROM p5_chat_attachments WHERE group_id = ? AND message_sequence IS NOT NULL ORDER BY created_at ASC')
+  const stmtListGroupAttachmentsBySeqs = metaDb.prepare(`
+    SELECT * FROM p5_chat_attachments
+    WHERE group_id = ? AND message_sequence IN (SELECT value FROM json_each(?))
+    ORDER BY created_at ASC
+  `)
   const stmtDeleteTurnMeta = metaDb.prepare('DELETE FROM p5_chat_turn_meta WHERE operation_id = ?')
   const stmtDeleteHandoffs = metaDb.prepare('DELETE FROM p5_chat_handoffs WHERE group_id = ?')
   const stmtDeleteAttachments = metaDb.prepare('DELETE FROM p5_chat_attachments WHERE group_id = ? RETURNING rel_path')
@@ -172,7 +208,7 @@ export function createChatService({
   const dirtyTextOps = new Map() // operationId -> latest turn-text event
 
   const onApprovalChange = (approval) => {
-    if (!approval?.id) return
+    if (!approval?.id || approval.state === 'auto-allowed') return
     if (approval.state !== 'pending') {
       const groupId = approval.groupId ?? approvals.get(approval.id)?.groupId
       approvals.delete(approval.id)
@@ -355,6 +391,7 @@ export function createChatService({
     }
     if (event.type === 'approval') {
       const data = event.data
+      if (data?.state === 'auto-allowed') return
       if (data?.id) onApprovalChange({ ...data, groupId: event.groupId, operationId: event.operationId })
       broadcast('engine', event)
       return
@@ -420,9 +457,10 @@ export function createChatService({
     return existing.length > 0 ? existing : demo.groups.map((group) => engine.configureGroup(group))
   }
 
-  function readMetaMap() {
+  function readMetaForOps(operationIds) {
     const map = new Map()
-    for (const row of stmtListTurnMeta.all()) {
+    if (!operationIds.length) return map
+    for (const row of stmtListTurnMetaByOps.all(JSON.stringify(operationIds))) {
       map.set(row.operation_id, {
         startedAt: row.started_at,
         endedAt: row.ended_at,
@@ -432,9 +470,25 @@ export function createChatService({
     return map
   }
 
-  function readAttachmentsBySequence(groupId) {
+  function readHandoffsForSequences(groupId, sequences) {
+    if (!sequences.length) return []
+    return stmtListHandoffsBySeqs.all(groupId, JSON.stringify(sequences)).map((row) => ({
+      id: row.id,
+      groupId: row.group_id,
+      rootSequence: row.root_sequence,
+      messageSequence: row.message_sequence,
+      sourceBotId: row.source_bot_id,
+      targetBotIds: JSON.parse(row.target_bot_ids_json),
+      hop: row.hop,
+      used: row.used,
+      maxHops: row.max_hops
+    }))
+  }
+
+  function readAttachmentsBySequence(groupId, sequences) {
     const bySeq = new Map()
-    for (const row of stmtListGroupAttachments.all(groupId)) {
+    if (!sequences.length) return bySeq
+    for (const row of stmtListGroupAttachmentsBySeqs.all(groupId, JSON.stringify(sequences))) {
       const list = bySeq.get(row.message_sequence) ?? []
       list.push({
         id: row.id,
@@ -449,44 +503,49 @@ export function createChatService({
     return bySeq
   }
 
+  function shapeTurn(turn, metaMap, rounds) {
+    const live = liveTurns.get(turn.operationId)
+    const saved = metaMap.get(turn.operationId)
+    const active = turn.status === 'queued' || turn.status === 'running'
+    const rawTools = live ? [...live.tools.values()] : (saved?.tools ?? [])
+    const base = {
+      ...turn,
+      streamText: live?.text ?? '',
+      streamRevision: live?.textRevision ?? 0,
+      startedAt: live?.startedAt ?? saved?.startedAt ?? null,
+      endedAt: live?.endedAt ?? saved?.endedAt ?? null,
+      round: rounds.get(turn.operationId) ?? null
+    }
+    if (active) {
+      return { ...base, tools: rawTools }
+    }
+    return { ...base, toolSummary: summarizeSettledTools(rawTools) }
+  }
+
   function readGroupView(groupId, limit = PAGE_SIZE) {
     const group = store.getGroup(groupId)
     if (!group) return null
     const raw = store.readMessages(groupId, { limit: limit + 1 })
     const hasMore = raw.length > limit
     const slice = hasMore ? raw.slice(raw.length - limit) : raw
-    const attBySeq = readAttachmentsBySequence(groupId)
+    const sequences = slice.map((m) => m.sequence)
+    const attBySeq = readAttachmentsBySequence(groupId, sequences)
     const messages = slice.map((m) => ({
       ...m,
       attachments: attBySeq.get(m.sequence) ?? []
     }))
-    const metaMap = readMetaMap()
-    const turns = store.listTurns(groupId).filter(turn => turn.kind !== 'session-handoff').map((turn) => {
-      const live = liveTurns.get(turn.operationId)
-      const saved = metaMap.get(turn.operationId)
-      const tools = live ? [...live.tools.values()] : (saved?.tools ?? [])
-      return {
-        ...turn,
-        streamText: live?.text ?? '',
-        streamRevision: live?.textRevision ?? 0,
-        startedAt: live?.startedAt ?? saved?.startedAt ?? null,
-        endedAt: live?.endedAt ?? saved?.endedAt ?? null,
-        tools
-      }
-    })
-    const handoffs = stmtListHandoffs.all(groupId).map((row) => ({
-      id: row.id,
-      groupId: row.group_id,
-      rootSequence: row.root_sequence,
-      messageSequence: row.message_sequence,
-      sourceBotId: row.source_bot_id,
-      targetBotIds: JSON.parse(row.target_bot_ids_json),
-      hop: row.hop,
-      used: row.used,
-      maxHops: row.max_hops
-    }))
+    const minTimeline = hasMore ? (slice[0]?.timelineSequence ?? 0) : 0
+    const opIds = slice.map((m) => m.operationId).filter(Boolean)
+    const windowTurns = store.listWindowTurns(groupId, { minTimeline, operationIds: opIds })
+    const metaMap = readMetaForOps(windowTurns.map((turn) => turn.operationId))
+    const rounds = store.turnRounds(groupId, windowTurns)
+    const turns = windowTurns.map((turn) => shapeTurn(turn, metaMap, rounds))
+    const handoffs = readHandoffsForSequences(groupId, sequences)
     const pausedChains = store.listPaused(groupId)
     const groupApprovals = [...approvals.values()].filter((a) => a.groupId === groupId)
+    const rawTasks = group.kind === 'dm'
+      ? []
+      : (tasks?.listSummaries ? tasks.listSummaries(groupId) : (tasks?.list(groupId) ?? []).map(trimClosedTask))
     return {
       group: { ...group, members: group.members.map(member => ({
         ...member, ...sessionRotationState(groupId, member.id)
@@ -497,7 +556,7 @@ export function createChatService({
       handoffs,
       pausedChains,
       approvals: groupApprovals,
-      tasks: group.kind === 'dm' ? [] : (tasks?.list(groupId) ?? []),
+      tasks: rawTasks,
       effortOverrides: tasks?.manualEfforts?.(groupId) ?? {}
     }
   }
@@ -564,14 +623,28 @@ export function createChatService({
     const bots = await listBots()
     const allGroups = listGroups()
     const groupById = new Map(allGroups.map((g) => [g.id, g]))
+    const activeCounts = store.listActiveTurnCounts()
+    const runningByGroup = new Map()
+    const queuedByGroup = new Map()
+    for (const row of activeCounts) {
+      if (row.status === 'running') {
+        const list = runningByGroup.get(row.groupId) ?? []
+        list.push(row)
+        runningByGroup.set(row.groupId, list)
+      } else if (row.status === 'queued') {
+        queuedByGroup.set(row.groupId, (queuedByGroup.get(row.groupId) ?? 0) + row.count)
+      }
+    }
     const groups = []
     const dms = []
     for (const g of allGroups) {
-      const turns = store.listTurns(g.id)
       const pendingApprovals = [...approvals.values()].filter((a) => a.groupId === g.id && a.state === 'pending')
       const pendingBots = new Set(pendingApprovals.map((a) => a.botId))
-      const working = turns.filter((t) => t.status === 'running' && !pendingBots.has(t.botId)).length
-      const queued = turns.filter((t) => t.status === 'queued').length
+      let working = 0
+      for (const row of runningByGroup.get(g.id) ?? []) {
+        if (!pendingBots.has(row.botId)) working += row.count
+      }
+      const queued = queuedByGroup.get(g.id) ?? 0
       const summaries = g.kind === 'dm' ? dms : groups
       summaries.push({
         ...g,
@@ -604,11 +677,24 @@ export function createChatService({
     const raw = store.readMessages(groupId, { before: cursor, limit: safeLimit + 1 })
     const hasMore = raw.length > safeLimit
     const slice = hasMore ? raw.slice(raw.length - safeLimit) : raw
-    const attBySeq = readAttachmentsBySequence(groupId)
-    return {
-      messages: slice.map((m) => ({ ...m, attachments: attBySeq.get(m.sequence) ?? [] })),
-      hasMore
+    const sequences = slice.map((m) => m.sequence)
+    const attBySeq = readAttachmentsBySequence(groupId, sequences)
+    const messages = slice.map((m) => ({ ...m, attachments: attBySeq.get(m.sequence) ?? [] }))
+    if (!slice.length) {
+      return { messages, hasMore, turns: [], handoffs: [] }
     }
+    const minTimeline = slice[0].timelineSequence
+    const boundary = Number.isFinite(cursor) ? store.getMessage(cursor) : null
+    const maxTimeline = boundary?.groupId === groupId
+      ? boundary.timelineSequence - 1
+      : slice.at(-1).timelineSequence
+    const opIds = slice.map((m) => m.operationId).filter(Boolean)
+    const pageTurns = store.listPageTurns(groupId, { minTimeline, maxTimeline, operationIds: opIds })
+    const metaMap = readMetaForOps(pageTurns.map((turn) => turn.operationId))
+    const rounds = store.turnRounds(groupId, pageTurns)
+    const turns = pageTurns.map((turn) => shapeTurn(turn, metaMap, rounds))
+    const handoffs = readHandoffsForSequences(groupId, sequences)
+    return { messages, hasMore, turns, handoffs }
   }
 
   function readTurnProcess(groupId, operationId) {
@@ -616,7 +702,10 @@ export function createChatService({
     if (!turn || turn.groupId !== groupId || turn.kind === 'session-handoff' || !store.getGroup(groupId)) {
       throw Object.assign(new Error('回合不存在'), { status: 404 })
     }
-    return { entries: processEntries(stmtGetProcess.get(operationId)), noPublicReply: turn.noPublicReply === true }
+    const live = liveTurns.get(operationId)
+    const row = stmtGetProcess.get(operationId)
+    const tools = live ? [...live.tools.values()] : (row?.tools_json ? JSON.parse(row.tools_json) : [])
+    return { entries: processEntries(row), noPublicReply: turn.noPublicReply === true, tools }
   }
 
   async function configureGroup({ id, name, memberIds, members: rawMembers, replyMode, maxHops }) {
@@ -753,7 +842,7 @@ export function createChatService({
         }
       } : undefined
       const message = engine.send(groupId, text.trim(), bind, cleanSkills(picked, groupId, text))
-      const attBySeq = readAttachmentsBySequence(groupId)
+      const attBySeq = readAttachmentsBySequence(groupId, [message.sequence])
       const enriched = { ...message, attachments: attBySeq.get(message.sequence) ?? [] }
       if (enriched.attachments.length > 0) broadcast('message-attachments', { groupId, sequence: message.sequence, attachments: enriched.attachments })
       return enriched

@@ -583,6 +583,8 @@ export const CHAT_CSS = `
 /* 原创漫画气泡 */
 [data-p5-bots] .comic-bubble {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   background: var(--ink-deep);
   border: var(--border-w) solid var(--ivory);
   color: var(--ivory);
@@ -713,17 +715,204 @@ export const CHAT_CSS = `
   text-underline-offset: 2px;
 }
 
-[data-p5-bots] .comic-bubble code {
+[data-p5-bots] .comic-bubble :not(pre) > code,
+[data-p5-bots] .p5-md :not(pre) > code {
   font-family: var(--font-mono);
   background: var(--ink-2);
-  padding: 1px 4px;
+  border: 1px solid var(--line-subtle);
+  padding: 1px 5px;
   color: var(--ivory);
-  font-size: 13px;
+  font-size: 0.92em;
 }
 
 [data-p5-bots] .comic-bubble ul {
   margin: var(--sp-2) 0;
   padding-left: var(--sp-4);
+}
+
+/* 群聊 GFM Markdown 排版（无主题方框气泡与 TaskPane 默认基线） */
+[data-p5-bots] .p5-md {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.65;
+}
+
+[data-p5-bots] .p5-md > :first-child { margin-top: 0; }
+[data-p5-bots] .p5-md > :last-child { margin-bottom: 0; }
+
+[data-p5-bots] .p5-md .md-p {
+  margin: 0 0 0.65em;
+}
+
+[data-p5-bots] .p5-md .md-h1,
+[data-p5-bots] .p5-md .md-h2,
+[data-p5-bots] .p5-md .md-h3 {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--white);
+}
+
+[data-p5-bots] .p5-md .md-h1 {
+  margin: 1.05em 0 0.45em;
+  font-size: 1.32em;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+[data-p5-bots] .p5-md .md-h2 {
+  margin: 0.95em 0 0.4em;
+  font-size: 1.18em;
+  font-weight: 800;
+  line-height: 1.4;
+}
+
+[data-p5-bots] .p5-md .md-h3 {
+  margin: 0.85em 0 0.35em;
+  font-size: 1.06em;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+[data-p5-bots] .p5-md .md-strong {
+  font-weight: 800;
+  color: var(--white);
+}
+
+[data-p5-bots] .p5-md .md-em {
+  font-style: italic;
+}
+
+[data-p5-bots] .p5-md .md-del {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+[data-p5-bots] .p5-md .md-ul,
+[data-p5-bots] .p5-md .md-ol {
+  margin: 0.55em 0;
+  padding-left: 1.5em;
+}
+
+[data-p5-bots] .p5-md .md-ul { list-style-type: disc; }
+[data-p5-bots] .p5-md .md-ul .md-ul { list-style-type: circle; }
+[data-p5-bots] .p5-md .md-ul .md-ul .md-ul { list-style-type: square; }
+[data-p5-bots] .p5-md .md-ol { list-style-type: decimal; }
+
+[data-p5-bots] .p5-md .md-li {
+  margin: 0.22em 0;
+}
+
+[data-p5-bots] .p5-md .md-li > .md-ul,
+[data-p5-bots] .p5-md .md-li > .md-ol {
+  margin: 0.25em 0 0.2em;
+}
+
+[data-p5-bots] .p5-md .md-quote {
+  margin: 0.65em 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--crimson);
+  background: var(--ink-1);
+  color: var(--text-secondary);
+}
+
+[data-p5-bots] .p5-md .md-quote > :first-child { margin-top: 0; }
+[data-p5-bots] .p5-md .md-quote > :last-child { margin-bottom: 0; }
+
+[data-p5-bots] .p5-md .md-hr {
+  border: 0;
+  border-top: 1px solid var(--line-strong);
+  margin: 0.85em 0;
+}
+
+[data-p5-bots] .p5-md .md-table-wrap {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.7em 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+[data-p5-bots] .p5-md .md-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: normal;
+  word-break: normal;
+  background: var(--ink-1);
+  color: var(--ivory);
+}
+
+[data-p5-bots] .p5-md .md-table th,
+[data-p5-bots] .p5-md .md-table td {
+  border: 1px solid var(--line-strong);
+  padding: 6px 10px;
+  vertical-align: top;
+  text-align: left;
+  min-width: 5.5em;
+}
+
+[data-p5-bots] .p5-md .md-table thead th {
+  background: var(--ink-2);
+  color: var(--white);
+  font-weight: 700;
+}
+
+[data-p5-bots] .p5-md .md-table :not(pre) > code {
+  white-space: nowrap;
+}
+
+[data-p5-bots] .p5-md .md-code-block {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0.7em 0;
+  background: var(--ink-2);
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--crimson);
+}
+
+[data-p5-bots] .p5-md .md-code-lang {
+  padding: 3px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--ink-1);
+  border-bottom: 1px solid var(--line-subtle);
+  letter-spacing: 0.03em;
+}
+
+[data-p5-bots] .p5-md .md-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  color: var(--ivory);
+  background: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+[data-p5-bots] .p5-md .md-pre code {
+  display: inline-block;
+  min-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  white-space: inherit;
 }
 
 [data-p5-bots] .stream-cursor {
@@ -913,6 +1102,154 @@ export const CHAT_CSS = `
   text-align: right;
 }
 
+/* P5 theme comic bubble. Applied only while the installed theme publishes --p5-reference-bubble
+   (same detection as the avatars); the artwork is read at runtime and never bundled. Parameters
+   follow the theme: border-image slice 52 38 26 43 fill / width 32px 23px 16px 27px / outset 0 stretch. */
+[data-p5-bots] .comic-bubble.is-themed {
+  isolation: isolate;
+  /* wide enough for the name tag, which hangs on the top corner */
+  min-width: 8.5em;
+  min-height: 50px;
+  margin-top: 4px;
+  padding: 14px 29px 14px 16px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  line-height: 1.65;
+}
+
+[data-p5-bots] .comic-bubble.is-themed.comic-bubble-owner {
+  padding: 14px 16px 14px 29px;
+}
+
+[data-p5-bots] .comic-bubble.is-themed::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -1px -3px -2px -17px;
+  background: transparent;
+  border: 0 solid transparent;
+  border-image: var(--p5-reference-bubble) 52 38 26 43 fill / 32px 23px 16px 27px / 0 stretch;
+  pointer-events: none;
+}
+
+[data-p5-bots] .comic-bubble.is-themed.comic-bubble-owner::before {
+  inset: -1px -17px -2px -3px;
+  transform: scaleX(-1);
+}
+
+[data-p5-bots] .comic-bubble.is-themed .comic-bubble-tail-left,
+[data-p5-bots] .comic-bubble.is-themed .comic-bubble-tail-right { display: none; }
+
+[data-p5-bots] .comic-bubble.is-themed .comic-speaker-chip {
+  display: block;
+  position: absolute;
+  z-index: 1;
+  top: -10px;
+  height: 16px;
+  margin: 0;
+  padding: 0 9px;
+  border: 0;
+  background: #fff9ec;
+  color: #111014;
+  clip-path: polygon(4px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+  font: italic 900 10px/16px "Arial Black", "Segoe UI", sans-serif;
+  letter-spacing: .12em;
+  white-space: nowrap;
+  transform: rotate(-2deg);
+}
+
+[data-p5-bots] .comic-bubble.is-themed .comic-speaker-chip.is-bot { left: 13px; }
+
+[data-p5-bots] .comic-bubble.is-themed .comic-speaker-chip.is-you {
+  right: 13px;
+  left: auto;
+  background: #ac0a2b;
+  color: #fffaf2;
+  transform: rotate(2deg);
+}
+
+[data-p5-bots] .comic-bubble.is-themed .msg-meta-time { margin-top: 4px; color: #d7c8bf; }
+
+/* P5 主题漫画气泡下的 GFM 配色（复用主题 transcript.css 色板，保证清晰对比度） */
+[data-p5-bots] .comic-bubble.is-themed .p5-md {
+  color: #fffaf4;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-h1,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-h2,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-h3,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-strong {
+  color: #fffaf4;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .http-link {
+  color: #ffb5b9;
+}
+
+[data-p5-bots] .comic-bubble.is-themed.comic-bubble-owner .http-link {
+  color: #fff3c8;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md :not(pre) > code,
+[data-p5-bots] .comic-bubble.is-themed :not(pre) > code {
+  color: #ffd1a7;
+  background: #32272c;
+  border-color: #594e53;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-quote {
+  border-left-color: #cf2944;
+  background: #211f25;
+  color: #e9ded9;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-hr {
+  border-top-color: #706066;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table-wrap,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-pre {
+  scrollbar-color: #706066 transparent;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table {
+  background: #211f25;
+  color: #fffaf4;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table th,
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table td {
+  border-color: #706066;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-table thead th {
+  background: #362c33;
+  color: #fff6e9;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-code-block {
+  background: #211f25;
+  border-color: #594e53;
+  border-left: 3px solid #cf2944;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-code-lang {
+  background: #362c33;
+  color: #fff6e9;
+  border-bottom-color: #706068;
+}
+
+[data-p5-bots] .comic-bubble.is-themed .p5-md .md-pre {
+  color: #f4eee1;
+}
+
+[data-p5-bots] .turn-ended-time {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 [data-p5-bots] .msg-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -951,6 +1288,7 @@ export const CHAT_CSS = `
 /* 回合卡 */
 [data-p5-bots] .turn-card {
   position: relative;
+  min-width: 0;
   background: var(--ink-1);
   border: var(--border-w) solid var(--line-subtle);
   padding: var(--sp-4);
@@ -1216,7 +1554,7 @@ export const CHAT_CSS = `
 }
 [data-p5-bots] .turn-process-text.is-reasoning { font-size: 12px; opacity: .6; }
 [data-p5-bots] .turn-process-note { font-size: 12px; color: var(--text-secondary); }
-[data-p5-bots] .turn-bubble-wrap { padding-top: 10px; padding-left: var(--sp-4); }
+[data-p5-bots] .turn-bubble-wrap { min-width: 0; max-width: 100%; padding-top: 10px; padding-left: var(--sp-4); }
 [data-p5-bots] .turn-bubble-wrap .comic-bubble { max-width: 92%; }
 
 /* 接力分隔线 */

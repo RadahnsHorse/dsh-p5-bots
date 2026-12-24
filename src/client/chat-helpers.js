@@ -334,10 +334,21 @@ export function formatElapsed(startedAt, endedAt, now = Date.now()) {
   return `${min}m${String(rem).padStart(2, '0')}s`
 }
 
-export function formatTimeClock(ts) {
+// Message time: HH:MM for today, MM-DD HH:MM for any other day; no seconds.
+// Missing or invalid values (old rows never stored a time) return '' instead of inventing one.
+export function formatTimeClock(ts, now = Date.now()) {
   if (!ts) return ''
   const d = new Date(ts)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  if (Number.isNaN(d.getTime())) return ''
+  const two = value => String(value).padStart(2, '0')
+  const clock = `${two(d.getHours())}:${two(d.getMinutes())}`
+  const today = new Date(now)
+  const sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate()
+  return sameDay ? clock : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${clock}`
+}
+
+export function bubbleClass(base, themed) {
+  return themed ? `${base} is-themed` : base
 }
 
 /**

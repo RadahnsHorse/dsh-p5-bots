@@ -22,6 +22,8 @@ const schema = `
   CREATE TABLE IF NOT EXISTS p5_runtime_approvals (
     id TEXT PRIMARY KEY, turn TEXT NOT NULL, state TEXT NOT NULL, record TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS p5_runtime_approvals_turn
+    ON p5_runtime_approvals(turn);
   CREATE TABLE IF NOT EXISTS p5_runtime_failures (
     ordinal INTEGER PRIMARY KEY, record TEXT NOT NULL
   );

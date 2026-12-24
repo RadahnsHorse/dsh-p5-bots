@@ -5,6 +5,7 @@
 
 import { isExecutablePath } from '../runtime/file-path.js'
 import { botsJsonFetch } from './bots-store.js'
+import { renderMarkdown } from './markdown.js'
 
 const FILES_API = '/api/p5-bots/files'
 
@@ -135,49 +136,10 @@ export function createFileLink(React) {
 }
 
 export function createRichText(React) {
-  const { createElement: h, Fragment } = React
+  const { createElement: h } = React
   const FileLink = createFileLink(React)
 
   return function RichText({ text, memberNames, skillTokens = [], streaming = false, tokenizeLine }) {
-    const lines = String(text ?? '').split('\n')
-    const blocks = []
-    let bulletBuf = []
-    const flushBullets = (keyBase) => {
-      if (bulletBuf.length === 0) return
-      blocks.push(h('ul', { key: `ul-${keyBase}` },
-        ...bulletBuf.map((line, i) => h('li', { key: i }, ...renderTokens(tokenizeLine(line, memberNames, skillTokens, { linkify: !streaming }))))
-      ))
-      bulletBuf = []
-    }
-    const renderTokens = (tokens) => tokens.map((tok, i) => {
-      if (tok.kind === 'code') return h('code', { key: i }, tok.text)
-      if (tok.kind === 'mention') return h('span', { key: i, className: 'mention-hl' }, tok.text)
-      if (tok.kind === 'skill') return h('span', { key: i, className: 'skill-token' }, tok.text)
-      if (tok.kind === 'file') return h(FileLink, { key: i, path: tok.path, label: tok.label })
-      if (tok.kind === 'http') {
-        return h('a', {
-          key: i, className: 'http-link', href: tok.href, target: '_blank', rel: 'noreferrer'
-        }, tok.text)
-      }
-      return tok.text
-    })
-    lines.forEach((line, idx) => {
-      const bulletMatch = /^\s*[-*•]\s+(.*)$/.exec(line)
-      if (bulletMatch) {
-        bulletBuf.push(bulletMatch[1])
-        return
-      }
-      flushBullets(idx)
-      const isLast = idx === lines.length - 1
-      blocks.push(h('div', { key: `p-${idx}` },
-        ...renderTokens(tokenizeLine(line, memberNames, skillTokens, { linkify: !streaming })),
-        streaming && isLast ? h('span', { className: 'stream-cursor', 'aria-hidden': true }) : null
-      ))
-    })
-    flushBullets('end')
-    if (streaming && blocks.length === 0) {
-      blocks.push(h('div', { key: 'cursor-only' }, h('span', { className: 'stream-cursor', 'aria-hidden': true })))
-    }
-    return h(Fragment, null, ...blocks)
+    return renderMarkdown(text, { h, FileLink, memberNames, skillTokens, streaming, tokenizeLine })
   }
 }

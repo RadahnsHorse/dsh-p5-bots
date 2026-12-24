@@ -134,12 +134,18 @@ export function waitForBotsRuntime() {
   return startupCheck
 }
 
-export async function botsJsonFetch(fullUrl, payload, methodOverride) {
+export async function botsJsonFetch(fullUrl, payload, methodOverride, { signal } = {}) {
   await waitForBotsRuntime()
+  if (signal?.aborted) {
+    const err = new Error('The operation was aborted.')
+    err.name = 'AbortError'
+    throw err
+  }
   const method = methodOverride ?? (payload !== undefined ? 'POST' : 'GET')
   const res = await fetch(fullUrl, {
     method,
     credentials: 'same-origin',
+    ...(signal ? { signal } : {}),
     ...(payload !== undefined
       ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
       : {})
@@ -153,7 +159,12 @@ export async function botsJsonFetch(fullUrl, payload, methodOverride) {
   return data
 }
 
-export function createBotsStore() {
+export function createBotsStore(options = {}) {
+  const refreshMinIntervalMs = Number.isFinite(options?.refreshMinIntervalMs)
+    ? Math.max(0, options.refreshMinIntervalMs)
+    : 250
+  const nowFn = typeof options?.now === 'function' ? options.now : () => Date.now()
+
   let state = {
     chatState: null,
     rosterBots: null,
@@ -187,8 +198,30 @@ export function createBotsStore() {
   let rafId = 0
   let initialized = false
   let requestSeq = 0
+  let activeEventRefresh = null
+  let eventRefreshToken = 0
+  let refreshDirty = false
+  let refreshUrgentPending = false
+  let refreshTimer = null
+  let lastRefreshStart = null
   const orderSubmitted = { groups: 0, bots: 0 }
   const orderConfirmed = { groups: 0, bots: 0 }
+
+  function clearScheduledRefresh() {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+    refreshDirty = false
+    refreshUrgentPending = false
+  }
+
+  function abortActiveEventRefresh() {
+    if (!activeEventRefresh) return
+    const prev = activeEventRefresh
+    activeEventRefresh = null
+    prev.controller.abort()
+  }
 
   function emit() {
     for (const fn of listeners) fn()
@@ -211,6 +244,7 @@ export function createBotsStore() {
     }
     streamInstance = snap?.streamInstance
     const next = { ...streamTexts }
+    const activeRunningIds = new Set()
     for (const turn of snap?.active?.turns ?? []) {
       const id = turn.operationId
       if (turn.status !== 'running') {
@@ -219,10 +253,18 @@ export function createBotsStore() {
         delete pendingStreams[id]
         continue
       }
+      activeRunningIds.add(id)
       const revision = turn.streamRevision ?? 0
       if (revision >= (textRevisions[id] ?? 0)) {
         next[id] = turn.streamText ?? ''
         textRevisions[id] = revision
+      }
+    }
+    for (const id of Object.keys(next)) {
+      if (!activeRunningIds.has(id)) {
+        delete next[id]
+        delete textRevisions[id]
+        delete pendingStreams[id]
       }
     }
     streamTexts = next
@@ -230,6 +272,43 @@ export function createBotsStore() {
   }
 
   let paintedRevision = -1
+
+  function isActiveTurnStatus(status) {
+    return status === 'running' || status === 'queued'
+  }
+
+  function handoffKey(handoff) {
+    return handoff?.id ?? `${handoff?.messageSequence}-${handoff?.hop}`
+  }
+
+  function mergeTurns(olderTurns = [], newerTurns = []) {
+    const newerById = new Map()
+    for (const turn of newerTurns) {
+      if (turn?.operationId) newerById.set(turn.operationId, turn)
+    }
+    const keptOlder = []
+    const seenOlder = new Set()
+    for (const turn of olderTurns) {
+      const id = turn?.operationId
+      if (!id || newerById.has(id) || seenOlder.has(id)) continue
+      seenOlder.add(id)
+      keptOlder.push(turn)
+    }
+    return [...keptOlder, ...newerTurns]
+  }
+
+  function mergeHandoffs(olderHandoffs = [], newerHandoffs = []) {
+    const newerKeys = new Set(newerHandoffs.map(handoffKey))
+    const keptOlder = []
+    const seenOlder = new Set()
+    for (const handoff of olderHandoffs) {
+      const key = handoffKey(handoff)
+      if (newerKeys.has(key) || seenOlder.has(key)) continue
+      seenOlder.add(key)
+      keptOlder.push(handoff)
+    }
+    return [...keptOlder, ...newerHandoffs]
+  }
 
   function keepLoadedMessages(next) {
     const previous = state.chatState?.active
@@ -240,10 +319,26 @@ export function createBotsStore() {
     const before = previous?.messages
     if (!sameOpening || !active?.hasMore || !firstRecent || !before?.length ||
         before.at(-1).sequence < firstRecent) return next
-    // A fresh SSE/HTTP tail slides forward. Retain the already-read portion of this opening.
+    // A fresh SSE/HTTP tail slides forward. Retain the already-read portion of this opening,
+    // including older turns and handoffs loaded via GET /messages so slim /state does not drop them.
     const earlier = before.filter(message => message.sequence < firstRecent)
     if (!earlier.length) return next
-    return { ...next, active: { ...active, messages: [...earlier, ...active.messages], hasMore: previous.hasMore } }
+    const newerTurnIds = new Set((active.turns ?? []).map(turn => turn?.operationId).filter(Boolean))
+    // Fresh /state includes all currently queued/running turns per contract; drop stale active turns that vanished.
+    const earlierTurns = (previous.turns ?? []).filter(turn =>
+      turn?.operationId && !newerTurnIds.has(turn.operationId) && !isActiveTurnStatus(turn.status)
+    )
+    const earlierHandoffs = (previous.handoffs ?? []).filter(h => (h?.messageSequence ?? Infinity) < firstRecent)
+    return {
+      ...next,
+      active: {
+        ...active,
+        messages: [...earlier, ...active.messages],
+        turns: mergeTurns(earlierTurns, active.turns ?? []),
+        handoffs: mergeHandoffs(earlierHandoffs, active.handoffs ?? []),
+        hasMore: previous.hasMore
+      }
+    }
   }
 
   function orderSeen() {
@@ -258,14 +353,22 @@ export function createBotsStore() {
     return { groups: pick('groups'), bots: pick('bots') }
   }
 
-  async function refreshChatState(targetId) {
+  async function fetchChatState(targetId, { fromEvent = false, signal } = {}) {
+    const gid = targetId !== undefined ? targetId : state.activeTargetId
+    // Reject stale-group callbacks before touching requestSeq, timers, or in-flight event refreshes.
+    if (gid && state.activeTargetId && gid !== state.activeTargetId) return null
+    if (!fromEvent) {
+      clearScheduledRefresh()
+      abortActiveEventRefresh()
+      lastRefreshStart = nowFn()
+    }
     const reqId = ++requestSeq
     const seenOrder = orderSeen()
-    const gid = targetId !== undefined ? targetId : state.activeTargetId
     const query = gid ? `?groupId=${encodeURIComponent(gid)}` : ''
     try {
-      const raw = await botsJsonFetch(BOTS_CHAT_API + '/state' + query)
-      if (reqId !== requestSeq) return null
+      const raw = await botsJsonFetch(BOTS_CHAT_API + '/state' + query, undefined, undefined, { signal })
+      if (signal?.aborted || reqId !== requestSeq) return null
+      if (gid && state.activeTargetId && gid !== state.activeTargetId) return null
       const next = keepLoadedMessages(normalizeChatSnapshot(raw))
       if (next) next.sidebarOrder = fresherSidebarOrder(next.sidebarOrder, seenOrder)
       const nextActiveId = gid && next.active?.group?.id === gid
@@ -280,12 +383,82 @@ export function createBotsStore() {
       mergeStreamTextsFromSnapshot(next)
       return next
     } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') return null
       if (reqId !== requestSeq) return null
       if (error.status === 404) {
         setState({ chatAvailable: false, connected: false })
         return null
       }
       throw error
+    }
+  }
+
+  function refreshChatState(targetId) {
+    return fetchChatState(targetId, { fromEvent: false })
+  }
+
+  function runScheduledEventRefresh() {
+    refreshTimer = null
+    const elapsed = lastRefreshStart !== null ? nowFn() - lastRefreshStart : refreshMinIntervalMs
+    const wait = Math.max(0, refreshMinIntervalMs - elapsed)
+    if (wait > 0) {
+      if (eventSource && (refreshDirty || refreshUrgentPending)) {
+        refreshTimer = setTimeout(runScheduledEventRefresh, wait)
+      }
+      return
+    }
+    if (activeEventRefresh) {
+      if (!refreshUrgentPending) return
+      abortActiveEventRefresh()
+    }
+    refreshDirty = false
+    refreshUrgentPending = false
+    const controller = new AbortController()
+    const token = ++eventRefreshToken
+    activeEventRefresh = { token, controller }
+    lastRefreshStart = nowFn()
+    void fetchChatState(state.activeTargetId, { fromEvent: true, signal: controller.signal })
+      .catch(() => {})
+      .finally(() => {
+        if (activeEventRefresh?.token !== token) return
+        activeEventRefresh = null
+        if ((refreshDirty || refreshUrgentPending) && eventSource) {
+          const nextWait = Math.max(0, refreshMinIntervalMs - (nowFn() - lastRefreshStart))
+          if (refreshTimer === null) {
+            refreshTimer = setTimeout(runScheduledEventRefresh, nextWait)
+          }
+        }
+      })
+  }
+
+  function scheduleEventRefresh({ urgent = false } = {}) {
+    refreshDirty = true
+    if (urgent) refreshUrgentPending = true
+    const elapsed = lastRefreshStart !== null ? nowFn() - lastRefreshStart : refreshMinIntervalMs
+    const wait = Math.max(0, refreshMinIntervalMs - elapsed)
+    if (activeEventRefresh) {
+      if (!refreshUrgentPending) return
+      if (wait === 0) {
+        if (refreshTimer !== null) {
+          clearTimeout(refreshTimer)
+          refreshTimer = null
+        }
+        runScheduledEventRefresh()
+      } else if (refreshTimer === null) {
+        refreshTimer = setTimeout(runScheduledEventRefresh, wait)
+      }
+      return
+    }
+    if (wait === 0) {
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+      runScheduledEventRefresh()
+      return
+    }
+    if (refreshTimer === null) {
+      refreshTimer = setTimeout(runScheduledEventRefresh, wait)
     }
   }
 
@@ -303,6 +476,8 @@ export function createBotsStore() {
   }
 
   function closeStream() {
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
     if (eventSource) {
       eventSource.close()
       eventSource = null
@@ -355,7 +530,10 @@ export function createBotsStore() {
         return
       }
       if (msg.type === 'snapshot') {
-        const snap = keepLoadedMessages(normalizeChatSnapshot(msg.payload))
+        const incoming = normalizeChatSnapshot(msg.payload)
+        const incomingId = incoming?.active?.group?.id ?? incoming?.activeGroupId ?? null
+        if (state.activeTargetId && incomingId && incomingId !== state.activeTargetId) return
+        const snap = keepLoadedMessages(incoming)
         if (snap) snap.sidebarOrder = fresherSidebarOrder(snap.sidebarOrder, seenOrder)
         setState({
           chatState: snap,
@@ -373,7 +551,7 @@ export function createBotsStore() {
         if (!rafId) rafId = requestAnimationFrame(flushRaf)
         return
       }
-      void refreshChatState(state.activeTargetId).catch(() => {})
+      scheduleEventRefresh({ urgent: msg.type === 'approval' })
     }
 
     es.onerror = () => {
@@ -417,12 +595,17 @@ export function createBotsStore() {
   }
 
   function setActiveTarget(targetId) {
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
+    requestSeq += 1
     setState({ activeTargetId: targetId, chatOpenRevision: state.chatOpenRevision + 1 })
     ensureStream(true)
     return refreshChatState(targetId)
   }
 
   async function openGroup(groupId, layout) {
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
     requestSeq += 1
     setState({ activeTargetId: groupId, chatOpenRevision: state.chatOpenRevision + 1 })
     ensureStream(true)
@@ -432,6 +615,8 @@ export function createBotsStore() {
 
   async function openDm(botId, layout) {
     const dmId = dmIdForBot(botId)
+    clearScheduledRefresh()
+    abortActiveEventRefresh()
     requestSeq += 1
     setState({ activeTargetId: dmId, chatOpenRevision: state.chatOpenRevision + 1 })
     layout?.selectPanel?.('dsh-p5-bots-chat')
@@ -534,17 +719,30 @@ export function createBotsStore() {
     return res
   }
 
-  function mergeOlderMessages(groupId, olderMessages, hasMore) {
+  function mergeOlderMessages(groupId, olderMessages, hasMore, olderTurns = [], olderHandoffs = []) {
     const cur = state.chatState
     if (!cur?.active || cur.active.group?.id !== groupId) return
     const seen = new Set(cur.active.messages.map((m) => m.sequence))
-    const older = olderMessages.filter(message => !seen.has(message.sequence))
-    if (!older.length && hasMore) return
+    const older = (olderMessages ?? []).filter(message => !seen.has(message.sequence))
+    const currentTurnIds = new Set((cur.active.turns ?? []).map(turn => turn?.operationId).filter(Boolean))
+    // Never let an older page resurrect a stale queued/running status absent from current /state.
+    const safeOlderTurns = (olderTurns ?? []).filter(turn =>
+      turn?.operationId && !currentTurnIds.has(turn.operationId) && !isActiveTurnStatus(turn.status)
+    )
+    const nextTurns = safeOlderTurns.length ? mergeTurns(safeOlderTurns, cur.active.turns ?? []) : (cur.active.turns ?? [])
+    const nextHandoffs = olderHandoffs?.length ? mergeHandoffs(olderHandoffs, cur.active.handoffs ?? []) : (cur.active.handoffs ?? [])
+    if (!older.length && hasMore && nextTurns === cur.active.turns && nextHandoffs === cur.active.handoffs) return
     const merged = [...older, ...cur.active.messages]
     setState({
       chatState: {
         ...cur,
-        active: { ...cur.active, messages: merged, hasMore: cur.active.hasMore && hasMore }
+        active: {
+          ...cur.active,
+          messages: merged,
+          turns: nextTurns,
+          handoffs: nextHandoffs,
+          hasMore: cur.active.hasMore && hasMore
+        }
       }
     })
   }

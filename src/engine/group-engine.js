@@ -423,7 +423,7 @@ export class GroupEngine {
       const { ids, addressed } = cli ? { ids: [target.id], addressed: true } : group.kind === 'dm'
         ? { ids: group.members.filter((member) => !member.paused).map((member) => member.id), addressed: true }
         : ownerAudience(text, group)
-      const root = this.#store.addMessage({ groupId, author: { kind: 'owner' }, text,
+      const root = this.#store.addMessage({ groupId, author: { kind: 'owner' }, text, createdAt: Date.now(),
         ...(cli ? { commandMessage: true } : {}), ...(picked.length ? { skills: picked } : {}) })
       bindAttachments?.(root.sequence)
       events.push({ type: 'message', groupId, rootSequence: root.sequence, message: root })
@@ -1089,7 +1089,7 @@ export class GroupEngine {
       const status = event.type === 'error' ? 'error' : text === null ? 'quiet' : 'completed'
       const error = status === 'error' ? messageOf(event.error) : null
       const reply = text === null ? null : this.#store.addMessage({
-        groupId: group.id, rootSequence: turn.rootSequence, operationId: turn.operationId, text,
+        groupId: group.id, rootSequence: turn.rootSequence, operationId: turn.operationId, text, createdAt: Date.now(),
         ...(turn.cliCommand ? { commandMessage: true } : {}),
         author: { kind: 'bot', id: turn.botId, name: turn.botName, sessionId: turn.sessionId }
       })

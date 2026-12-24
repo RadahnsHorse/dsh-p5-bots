@@ -50,11 +50,20 @@ const TIMELINE_SCHEMA = `
     operation_id TEXT UNIQUE REFERENCES p5_engine_turns(operation_id) ON DELETE CASCADE,
     CHECK ((message_sequence IS NULL) != (operation_id IS NULL))
   );
+  CREATE INDEX IF NOT EXISTS p5_engine_turns_active
+    ON p5_engine_turns(group_id, json_extract(record, '$.status'), json_extract(record, '$.botId'))
+    WHERE json_extract(record, '$.status') IN ('running', 'queued');
+  CREATE INDEX IF NOT EXISTS p5_engine_turns_bot_ord
+    ON p5_engine_turns(group_id, json_extract(record, '$.botId'), ordinal)
+    WHERE json_extract(record, '$.kind') IS NOT 'session-handoff';
+  CREATE INDEX IF NOT EXISTS p5_engine_turns_session_op
+    ON p5_engine_turns(group_id, json_extract(record, '$.sessionId'), operation_id)
+    WHERE json_extract(record, '$.kind') IS NOT 'session-handoff';
 `
 
 const read = (row) => row && JSON.parse(row.record)
 const readTurn = (row) => row && { ...read(row), timelineSequence: row.timeline_sequence }
-const readMessage = (row) => row && { ...read(row), sequence: row.sequence, timelineSequence: row.timeline_sequence }
+const readMessage = (row) => row && { createdAt: null, ...read(row), sequence: row.sequence, timelineSequence: row.timeline_sequence }
 
 export class SqliteStore {
   #db
@@ -254,6 +263,145 @@ export class SqliteStore {
       JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
       WHERE t.group_id = ? ORDER BY t.ordinal
     `).all(groupId).map(readTurn)
+  }
+
+  listActiveTurnCounts() {
+    return this.#statement(`
+      SELECT group_id, json_extract(record, '$.status') AS status, json_extract(record, '$.botId') AS bot_id, COUNT(*) AS count
+      FROM p5_engine_turns
+      WHERE json_extract(record, '$.status') IN ('running', 'queued')
+      GROUP BY group_id, status, bot_id
+    `).all().map(row => ({ groupId: row.group_id, status: row.status, botId: row.bot_id, count: Number(row.count) }))
+  }
+
+  #expandRetryAncestors(groupId, selected) {
+    const visited = new Set(selected.keys())
+    let pending = []
+    for (const { turn } of selected.values()) {
+      if (turn.retryOf && !visited.has(turn.retryOf)) {
+        visited.add(turn.retryOf)
+        pending.push(turn.retryOf)
+      }
+    }
+    const stmt = this.#statement(`
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_turns t
+      JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
+      WHERE t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+        AND t.operation_id IN (SELECT value FROM json_each(?))
+    `)
+    while (pending.length > 0) {
+      const next = []
+      for (const row of stmt.all(groupId, JSON.stringify(pending))) {
+        const turn = readTurn(row)
+        selected.set(row.operation_id, { ordinal: Number(row.ordinal), turn })
+        if (turn.retryOf && !visited.has(turn.retryOf)) {
+          visited.add(turn.retryOf)
+          next.push(turn.retryOf)
+        }
+      }
+      pending = next
+    }
+    return [...selected.values()].sort((a, b) => a.ordinal - b.ordinal).map(entry => entry.turn)
+  }
+
+  listWindowTurns(groupId, { minTimeline = 0, operationIds = [] } = {}) {
+    const opJson = JSON.stringify(operationIds.filter(Boolean))
+    const rows = this.#statement(`
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_timeline e
+      JOIN p5_engine_turns t ON t.operation_id = e.operation_id
+      WHERE e.sequence >= ? AND t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+      UNION
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_turns t
+      JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
+      WHERE t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+        AND t.operation_id IN (SELECT value FROM json_each(?))
+      UNION
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_turns t
+      JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
+      WHERE t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+        AND json_extract(t.record, '$.status') IN ('running', 'queued')
+      UNION
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_turns t
+      JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
+      WHERE t.ordinal IN (
+        SELECT MAX(ordinal)
+        FROM p5_engine_turns
+        WHERE group_id = ? AND json_extract(record, '$.kind') IS NOT 'session-handoff'
+        GROUP BY json_extract(record, '$.botId')
+      )
+    `).all(minTimeline, groupId, groupId, opJson, groupId, groupId)
+    const selected = new Map()
+    for (const row of rows) {
+      selected.set(row.operation_id, { ordinal: Number(row.ordinal), turn: readTurn(row) })
+    }
+    return this.#expandRetryAncestors(groupId, selected)
+  }
+
+  listPageTurns(groupId, { minTimeline = 0, maxTimeline = Infinity, operationIds = [] } = {}) {
+    const hasMax = Number.isFinite(maxTimeline)
+    const opJson = JSON.stringify(operationIds.filter(Boolean))
+    const rows = this.#statement(`
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_timeline e
+      JOIN p5_engine_turns t ON t.operation_id = e.operation_id
+      WHERE e.sequence >= ? AND (? = 0 OR e.sequence <= ?)
+        AND t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+      UNION
+      SELECT t.ordinal, t.operation_id, t.record, e.sequence AS timeline_sequence
+      FROM p5_engine_turns t
+      JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
+      WHERE t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+        AND t.operation_id IN (SELECT value FROM json_each(?))
+    `).all(minTimeline, hasMax ? 1 : 0, hasMax ? maxTimeline : 0, groupId, groupId, opJson)
+    const selected = new Map()
+    for (const row of rows) {
+      selected.set(row.operation_id, { ordinal: Number(row.ordinal), turn: readTurn(row) })
+    }
+    return this.#expandRetryAncestors(groupId, selected)
+  }
+
+  turnRounds(groupId, turns) {
+    const pairs = new Set()
+    const sessionIds = new Set()
+    for (const turn of turns ?? []) {
+      if (!turn?.operationId || !turn.botId || !turn.sessionId) continue
+      pairs.add(`${turn.botId}\0${turn.sessionId}`)
+      sessionIds.add(turn.sessionId)
+    }
+    const rounds = new Map()
+    if (!sessionIds.size) return rounds
+    const rows = this.#statement(`
+      SELECT t.operation_id,
+             json_extract(t.record, '$.botId') AS bot_id,
+             json_extract(t.record, '$.sessionId') AS session_id,
+             e.sequence AS timeline_sequence
+      FROM p5_engine_turns t
+      JOIN p5_engine_timeline e ON e.operation_id = t.operation_id
+      WHERE t.group_id = ?
+        AND json_extract(t.record, '$.kind') IS NOT 'session-handoff'
+        AND json_extract(t.record, '$.sessionId') IN (SELECT value FROM json_each(?))
+      ORDER BY e.sequence ASC, t.operation_id ASC
+    `).all(groupId, JSON.stringify([...sessionIds]))
+    const counters = new Map()
+    for (const row of rows) {
+      const key = `${row.bot_id}\0${row.session_id}`
+      if (!pairs.has(key)) continue
+      const next = (counters.get(key) ?? 0) + 1
+      counters.set(key, next)
+      rounds.set(row.operation_id, next)
+    }
+    return rounds
   }
 
   listOwedTurns(groupId) {
