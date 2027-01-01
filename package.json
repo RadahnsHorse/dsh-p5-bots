@@ -1,6 +1,6 @@
 {
   "name": "dsh-p5-bots",
-  "version": "0.2.23",
+  "version": "0.2.24",
   "type": "module",
   "description": "Phantom Thieves multi-agent runtime for DeepSeek Harness",
   "main": "./index.js",
@@ -36,7 +36,7 @@
   ],
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.2.2-rc.5 <0.3.1"
+    "dsh": ">=0.2.2-rc.5 <0.3.1 || 0.4.0-rc.2"
   },
   "dsh": {
     "bundle": {

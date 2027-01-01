@@ -3699,6 +3699,27 @@ function createResizeKit(React) {
 const BOTS_CHAT_API = '/api/p5-bots/chat'
 const BOTS_ROSTER_API = '/api/p5-bots/roster'
 
+// Desktop waits for outstanding HTTP responses before it stops the host.
+// An open EventSource counts as a pending response, even with no active turn.
+function watchDesktopInstall(onChange) {
+  const updates = globalThis.dshDesktop?.updates
+  if (typeof updates?.subscribe !== 'function') return
+  let current = true
+  let notified = false
+  const unsubscribe = updates.subscribe(state => {
+    if (!current) return
+    notified = true
+    onChange(state?.phase === 'installing')
+  })
+  // A view can mount after the confirmation dialog has already opened.
+  if (typeof updates.status === 'function') {
+    void updates.status().then(state => {
+      if (current && !notified) onChange(state?.phase === 'installing')
+    }).catch(() => {})
+  }
+  return () => { current = false; unsubscribe?.() }
+}
+
 function cleanOrderIds(value) {
   if (!Array.isArray(value)) return []
   const seen = new Set()
@@ -3885,6 +3906,8 @@ function createBotsStore(options = {}) {
   let eventSource = null
   let eventSourceTargetId = undefined
   let streamRetainers = 0
+  let installing = false
+  let unwatchInstall
   let pendingStreams = {}
   let rafId = 0
   let initialized = false
@@ -4186,7 +4209,7 @@ function createBotsStore(options = {}) {
   }
 
   function ensureStream(forceReconnect = false) {
-    if (typeof EventSource !== 'function' || streamRetainers <= 0 || !state.chatAvailable) return
+    if (installing || typeof EventSource !== 'function' || streamRetainers <= 0 || !state.chatAvailable) return
     const target = state.activeTargetId ?? ''
     if (!forceReconnect && eventSource && eventSourceTargetId === target) return
     closeStream()
@@ -4252,6 +4275,16 @@ function createBotsStore(options = {}) {
 
   function retainStream() {
     streamRetainers += 1
+    if (streamRetainers === 1) {
+      unwatchInstall = watchDesktopInstall(paused => {
+        if (installing === paused) return
+        installing = paused
+        if (paused) {
+          closeStream()
+          setState({ connected: false })
+        } else ensureStream()
+      })
+    }
     if (!initialized) {
       initialized = true
       void refreshChatState().then(() => {
@@ -4263,7 +4296,12 @@ function createBotsStore(options = {}) {
     }
     return () => {
       streamRetainers = Math.max(0, streamRetainers - 1)
-      if (streamRetainers === 0) closeStream()
+      if (streamRetainers === 0) {
+        unwatchInstall?.()
+        unwatchInstall = undefined
+        installing = false
+        closeStream()
+      }
     }
   }
 
@@ -13168,18 +13206,32 @@ function createRosterViews(React, deps = {}) {
 
       useEffect(() => {
         let mounted = true
-        const events = new EventSource(api + '/stream')
-        events.onmessage = event => {
-          const snapshot = JSON.parse(event.data)
-          setState(snapshot)
-          setLive(true)
+        let events
+        const connect = () => {
+          const source = new EventSource(api + '/stream')
+          events = source
+          source.onmessage = event => {
+            if (source !== events) return
+            setState(JSON.parse(event.data))
+            setLive(true)
+          }
+          source.onerror = () => { if (source === events) setLive(false) }
         }
-        events.onerror = () => setLive(false)
+        connect()
+        const unwatch = watchDesktopInstall(paused => {
+          if (paused) {
+            events?.close()
+            events = undefined
+            setLive(false)
+          } else if (!events) connect()
+        })
         call('/models').then(data => { if (mounted) setModels(data) })
           .catch(error => { if (mounted) setProblem(error.message) })
         return () => {
           mounted = false
-          events.close()
+          unwatch?.()
+          events?.close()
+          events = undefined
         }
       }, [])
 

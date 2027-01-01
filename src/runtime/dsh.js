@@ -9,7 +9,8 @@ import { protect, silent } from './host-guard.js'
 import { modelRow, resolveModel } from './models.js'
 import { prepareAttachmentInput } from './turn-attachments.js'
 import {
-  assembledToolNames, enforcePresetPermission, hasToolSetApi, inspectAgentTools, inspectPreset, presetCatalog, presetFault
+  assembledToolNames, enforcePresetPermission, hasToolSetApi, inspectAgentTools, inspectPreset, presetCatalog, presetFault,
+  restrictAgentToNoTools
 } from './dsh-presets.js'
 import { applyDshSkills } from './skills.js'
 import {
@@ -345,7 +346,7 @@ export function createDshRuntimes(ctx, { createUserMessage, createAssistantMessa
       agentOptions,
       signal: turn.signal,
       async setup(agentCtx, handle) {
-        if (preset === 'none') agentCtx.tools.restrict({ allow: [] })
+        if (preset === 'none') restrictAgentToNoTools(agentCtx.tools)
         else if (preset) {
           try {
             const { id } = await ctx.get('agentPresets').mount(agentCtx, preset)

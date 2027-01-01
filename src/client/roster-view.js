@@ -5,7 +5,7 @@ import {
 import { RUNTIME_PARALLEL_CAP, slotLimitFor } from '../runtime/concurrency.js'
 import { DEFAULT_CONTEXT_LIMIT, ESTIMATED_CONTEXT_WINDOW, parseContextLimitK, resolveContextLimit } from '../runtime/context-limit.js'
 import { renderMaskAvatar, useThemePortraits } from './avatars.js'
-import { BOTS_CHAT_API, botsJsonFetch, waitForBotsRuntime } from './bots-store.js'
+import { BOTS_CHAT_API, botsJsonFetch, waitForBotsRuntime, watchDesktopInstall } from './bots-store.js'
 import {
   buildCliAgentOptions,
   pickDefaultCliRuntime,
@@ -1539,18 +1539,32 @@ export function createRosterViews(React, deps = {}) {
 
       useEffect(() => {
         let mounted = true
-        const events = new EventSource(api + '/stream')
-        events.onmessage = event => {
-          const snapshot = JSON.parse(event.data)
-          setState(snapshot)
-          setLive(true)
+        let events
+        const connect = () => {
+          const source = new EventSource(api + '/stream')
+          events = source
+          source.onmessage = event => {
+            if (source !== events) return
+            setState(JSON.parse(event.data))
+            setLive(true)
+          }
+          source.onerror = () => { if (source === events) setLive(false) }
         }
-        events.onerror = () => setLive(false)
+        connect()
+        const unwatch = watchDesktopInstall(paused => {
+          if (paused) {
+            events?.close()
+            events = undefined
+            setLive(false)
+          } else if (!events) connect()
+        })
         call('/models').then(data => { if (mounted) setModels(data) })
           .catch(error => { if (mounted) setProblem(error.message) })
         return () => {
           mounted = false
-          events.close()
+          unwatch?.()
+          events?.close()
+          events = undefined
         }
       }, [])
 

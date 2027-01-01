@@ -1,7 +1,7 @@
 import { RuntimeFault } from './errors.js'
 
 const labels = new Map([
-  ['standard', '标准模式'], ['ptc', 'PTC 模式'], ['minimal', '极简模式'], ['cordis', '创造模式']
+  ['standard', '标准模式'], ['chat', '聊天模式'], ['ptc', 'PTC 模式'], ['minimal', '极简模式'], ['cordis', '创造模式']
 ])
 const programReason = '这个模式能在 run_code 里直接读写文件、联网，绕过逐项审批，只能在完全权限下用'
 const unknownReason = '无法确认 DSH 模式的工具权限，请重选模式'
@@ -82,6 +82,18 @@ export function enforcePresetPermission(tools, permission) {
   if (permission !== 'full-access' && tools.includes('run_code')) {
     throw new RuntimeFault('configuration-invalid', programReason + '，请选择其它模式或修改权限档')
   }
+}
+
+// restrict() only masks inherited tools. RC2 also registers cua_run_code directly on
+// the agent after setup. Give just this agent an empty root for declarations and lookup.
+export function restrictAgentToNoTools(tools) {
+  tools.restrict({ allow: [] })
+  tools.setRoot?.({
+    include: () => () => {},
+    register() { throw new Error('Cannot register tools in no-tools mode') },
+    get: () => undefined,
+    getAll: () => []
+  })
 }
 
 // DSH 0.2.3-alpha.2 turned tool executors into root tool registries and removed ctx.tools.resolve(), definitions(),
